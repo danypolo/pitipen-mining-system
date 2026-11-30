@@ -1282,6 +1282,56 @@ def filter_locations_by_system(locations, system):
     return [row for row in locations if location_system_key(row[3]) == system]
 
 
+def rank_mineral_locations(minerals, system):
+    individual = {}
+    combined = {}
+    for mineral, locations in minerals.items():
+        best_places = {}
+        for method, place, chance, star_system in filter_locations_by_system(locations, system):
+            if chance is None:
+                continue
+            place_key = (location_system_key(star_system), place.casefold())
+            if place_key not in best_places or chance > best_places[place_key][2]:
+                best_places[place_key] = (method, place, chance)
+            if method:
+                rates = combined.setdefault((place_key, method, place), {})
+                rates[mineral] = max(chance, rates.get(mineral, chance))
+        individual[mineral] = sorted(best_places.values(),
+                                     key=lambda row: (-row[2], row[1].casefold(), row[0]))[:4]
+
+    shared = []
+    ranked = sorted(combined.items(), key=lambda item: (
+        -len(item[1]), -sum(item[1].values()) / len(item[1]), item[0]
+    ))
+    seen = set()
+    for (place_key, method, place), rates in ranked:
+        if len(rates) < 2 or place_key in seen:
+            continue
+        seen.add(place_key)
+        shared.append((method, place, rates, sum(rates.values()) / len(rates)))
+        if len(shared) == 4:
+            break
+    return individual, shared
+
+
+def location_method_label(method):
+    labels = {
+        "SpaceShip_Mineables": ("Nave", "Ship"),
+        "GroundVehicle_Mineables": ("ROC", "ROC"),
+        "Vehicle_Mineables": ("ROC", "ROC"),
+        "FPS_Mineables": ("A pie", "Hand"),
+        "Harvestables": ("Recolección", "Harvesting"),
+    }
+    return labels.get(method, (method or "—",) * 2)[LANG != "es"]
+
+
+def location_percent(chance):
+    if chance is None:
+        return "—"
+    number = f"{chance:.3f}".rstrip("0").rstrip(".")
+    return (number.replace(".", ",") if LANG == "es" else number) + " %"
+
+
 def mineral_locations(commodities, mineral, get_catalog):
     ids_by_endpoint = {endpoint: set() for endpoint in UEX_LOCATION_FIELDS}
     for commodity in commodities:
@@ -1827,6 +1877,9 @@ class App:
         self.locations_tab = tk.Frame(notebook, bg=BG)
         notebook.add(self.locations_tab, text="Ubicaciones" if LANG == "es" else "Locations")
         self._build_locations_tab()
+        comparison_tab = tk.Frame(notebook, bg=BG)
+        notebook.add(comparison_tab, text="Comparar minerales" if LANG == "es" else "Compare minerals")
+        self._build_comparison_tab(comparison_tab)
         body = scrollable_frame(scanner)
         mode_frame = tk.Frame(body, bg=BG); mode_frame.pack(fill="x", padx=8, pady=(6,3))
         self.mode_vars = {}; self.mode_checkbuttons = {}
@@ -1914,6 +1967,9 @@ class App:
         self.location_result = Queue()
         self.loaded_locations = []
         self.location_summary = ""
+        self.loaded_mineral = None
+        self.comparison_minerals = {}
+        self.location_system_var = tk.StringVar(master=self.root, value="Todos" if LANG == "es" else "All")
         options = {mineral_name_key(name): name for name in SURFACE_MINING_MATERIALS}
         options.update({key: name for key, (name, _) in favorite_signatures(self.mapping).items()})
         controls = tk.Frame(tab, bg=BG)
@@ -1922,6 +1978,7 @@ class App:
         self.location_mineral = ttk.Combobox(controls, values=names, state="readonly",
                                              style="Pitipen.TCombobox", font=f_alt(10))
         self.location_mineral.bind("<<ComboboxSelected>>", self._enable_location_lookup)
+        self.location_mineral.configure(width=12)
         self.location_mineral.pack(side="left", fill="x", expand=True)
         self.location_button = tk.Button(controls, text="Consultar" if LANG == "es" else "Look up",
                                          command=self._load_locations, bg=PANEL, fg=ACCENT,
@@ -1936,15 +1993,22 @@ class App:
             activebackground=PANEL_2, activeforeground=ACCENT, disabledforeground=MUTED,
             font=f_ui(9, "bold"), relief="solid", bd=1, padx=6, pady=2)
         self.clear_locations_button.pack(side="left", padx=(6, 0))
+        self.add_mineral_button = tk.Button(
+            controls, text="Añadir mineral" if LANG == "es" else "Add mineral",
+            command=self._add_comparison_mineral, bg=PANEL, fg=ACCENT,
+            activebackground=PANEL_2, activeforeground=ACCENT, disabledforeground=MUTED,
+            font=f_ui(9, "bold"), relief="solid", bd=1, padx=6, pady=2, state="disabled")
+        self.add_mineral_button.pack(side="left", padx=(6, 0))
         filters = tk.Frame(tab, bg=BG)
         filters.pack(fill="x", padx=6, pady=(0, 6))
         tk.Label(filters, text="Sistema" if LANG == "es" else "System",
                  bg=BG, fg=TEXT, font=f_alt(9)).pack(side="left", padx=(0, 6))
         self.location_system = ttk.Combobox(
             filters, values=(("Todos" if LANG == "es" else "All"), *LOCATION_SYSTEMS),
-            state="readonly", width=12, style="Pitipen.TCombobox", font=f_alt(10))
+            textvariable=self.location_system_var, state="readonly", width=12,
+            style="Pitipen.TCombobox", font=f_alt(10))
         self.location_system.current(0)
-        self.location_system.bind("<<ComboboxSelected>>", self._render_filtered_locations)
+        self.location_system.bind("<<ComboboxSelected>>", self._change_location_system)
         self.location_system.pack(side="left")
         self.location_status = tk.Label(tab, bg=BG, fg=MUTED, anchor="w", wraplength=365,
                                         justify="left", font=f_alt(9))
@@ -1969,19 +2033,45 @@ class App:
 
     def _enable_location_lookup(self, event):
         self.location_button.configure(state="normal")
+        self._update_add_mineral_button()
+
+    def _update_add_mineral_button(self):
+        mineral = self.location_mineral.get()
+        available = mineral and mineral not in self.comparison_minerals
+        state = "normal" if available and not self.location_mineral.instate(["disabled"]) else "disabled"
+        self.add_mineral_button.configure(state=state)
+
+    def _change_location_system(self, event=None):
+        self._render_filtered_locations()
+        self._render_comparison()
+
+    def _add_comparison_mineral(self):
+        mineral = self.location_mineral.get()
+        if not mineral or mineral in self.comparison_minerals:
+            return
+        if mineral == self.loaded_mineral:
+            self.comparison_minerals[mineral] = self.loaded_locations
+            self._update_add_mineral_button()
+            self._render_comparison()
+        else:
+            self._load_locations(add_to_comparison=True)
 
     def _clear_location_filters(self):
         self.location_mineral.set("")
         self.location_system.current(0)
         self.loaded_locations = []
+        self.loaded_mineral = None
         self.location_summary = ""
-        self._render_filtered_locations()
+        self._change_location_system()
         self.location_button.configure(state="disabled")
+        self._update_add_mineral_button()
 
-    def _load_locations(self):
+    def _load_locations(self, add_to_comparison=False):
         mineral = self.location_mineral.get()
         self.location_button.configure(state="disabled")
         self.location_mineral.state(["disabled"])
+        self._update_add_mineral_button()
+        self.loaded_mineral = None
         self.clear_locations_button.configure(state="disabled")
         self.loaded_locations = []
         self.location_summary = ""
@@ -1989,7 +2079,7 @@ class App:
         self.location_system.state(["disabled"])
         self.location_status.configure(text="Consultando ubicaciones…" if LANG == "es" else "Loading locations…")
         threading.Thread(target=self._fetch_locations, args=(mineral, load_uex_token()), daemon=True).start()
-        self.root.after(100, self._poll_locations)
+        self.root.after(100, self._poll_locations, mineral, add_to_comparison)
 
     def _fetch_wiki_locations(self, name):
         cached = self.wiki_location_cache.get(name)
@@ -2043,11 +2133,11 @@ class App:
             response = getattr(error, "response", None)
             self.location_result.put(([], "uex", f"HTTP {response.status_code}" if response is not None else "UEX"))
 
-    def _poll_locations(self):
+    def _poll_locations(self, mineral, add_to_comparison):
         try:
             locations, source, error = self.location_result.get_nowait()
         except Empty:
-            self.root.after(100, self._poll_locations)
+            self.root.after(100, self._poll_locations, mineral, add_to_comparison)
             return
         self.location_button.configure(state="normal")
         self.location_mineral.state(["!disabled"])
@@ -2066,7 +2156,12 @@ class App:
             status = ("No se encontraron ubicaciones." if spanish else "No locations found.")
         self.loaded_locations = locations
         self.location_summary = status
-        self._render_filtered_locations()
+        if not error:
+            self.loaded_mineral = mineral
+            if add_to_comparison:
+                self.comparison_minerals[mineral] = locations
+        self._update_add_mineral_button()
+        self._change_location_system()
 
     def _render_filtered_locations(self, event=None):
         spanish = LANG == "es"
@@ -2080,18 +2175,90 @@ class App:
         location_types = dict(zip(UEX_LOCATION_FIELDS,
                                   ("Sistema", "Planeta", "Luna", "Punto de interés", "Órbita") if spanish
                                   else ("System", "Planet", "Moon", "Point of interest", "Orbit")))
-        location_types.update({
-            "SpaceShip_Mineables": "Nave" if spanish else "Ship",
-            "GroundVehicle_Mineables": "ROC",
-            "FPS_Mineables": "A pie" if spanish else "Hand",
-            "Harvestables": "Recolección" if spanish else "Harvesting",
-        })
         for kind, location, chance, _system in locations:
-            percentage = "—"
-            if chance is not None:
-                number = f"{chance:.3f}".rstrip("0").rstrip(".")
-                percentage = (number.replace(".", ",") if spanish else number) + " %"
-            self.location_rows.insert("", "end", values=(location_types.get(kind, kind or "—"), location, percentage))
+            self.location_rows.insert("", "end", values=(
+                location_types.get(kind, location_method_label(kind)), location, location_percent(chance)
+            ))
+
+    def _build_comparison_tab(self, tab):
+        spanish = LANG == "es"
+        controls = tk.Frame(tab, bg=BG)
+        controls.pack(fill="x", padx=8, pady=6)
+        tk.Label(controls, text="Sistema" if spanish else "System", bg=BG, fg=TEXT,
+                 font=f_alt(9)).pack(side="left", padx=(0, 6))
+        systems = ttk.Combobox(controls, values=(("Todos" if spanish else "All"), *LOCATION_SYSTEMS),
+                               textvariable=self.location_system_var, state="readonly",
+                               width=12, style="Pitipen.TCombobox", font=f_alt(10))
+        systems.pack(side="left")
+        systems.bind("<<ComboboxSelected>>", self._change_location_system)
+        tk.Button(controls, text="Limpiar lista" if spanish else "Clear list",
+                  command=self._clear_comparison, bg=PANEL, fg=ACCENT, relief="solid",
+                  bd=1, font=f_ui(9, "bold")).pack(side="right")
+        self.comparison_body = scrollable_frame(tab)
+        self._render_comparison()
+
+    def _clear_comparison(self):
+        self.comparison_minerals.clear()
+        self._update_add_mineral_button()
+        self._render_comparison()
+
+    def _remove_comparison_mineral(self, mineral):
+        self.comparison_minerals.pop(mineral, None)
+        self._update_add_mineral_button()
+        self._render_comparison()
+
+    def _render_comparison(self):
+        body = self.comparison_body
+        for widget in body.winfo_children():
+            widget.destroy()
+        spanish = LANG == "es"
+
+        def label(parent, text, color=TEXT, heading=False):
+            return tk.Label(parent, text=text, bg=PANEL, fg=color, justify="left", anchor="w",
+                            font=f_ui(9, "bold") if heading else f_alt(10), wraplength=350)
+
+        if not self.comparison_minerals:
+            text = "Añade minerales desde Ubicaciones." if spanish else "Add minerals from Locations."
+            label(body, text, MUTED).pack(fill="x", padx=8, pady=6)
+            return
+
+        system = self.location_system_var.get()
+        system = system.casefold() if system in LOCATION_SYSTEMS else ""
+        individual, shared = rank_mineral_locations(self.comparison_minerals, system)
+        routes = tk.Frame(body, bg=PANEL)
+        routes.pack(fill="x", padx=8, pady=4)
+        label(routes, "Mejores ubicaciones compartidas" if spanish else "Best shared locations",
+              ACCENT, True).pack(fill="x", padx=6, pady=4)
+        if not shared:
+            text = ("No hay ubicaciones con datos para dos o más minerales del mismo método."
+                    if spanish else "No locations have rates for two or more minerals with the same method.")
+            label(routes, text, MUTED).pack(fill="x", padx=6, pady=4)
+        total = len(individual)
+        for method, place, rates, average in shared:
+            coverage = f"{len(rates)}/{total}"
+            title = f"{place} · {location_method_label(method)}"
+            summary = f"{coverage} · {'Media' if spanish else 'Mean'} {location_percent(average)}"
+            if len(rates) < total:
+                summary += " · Cobertura parcial" if spanish else " · Partial coverage"
+            details = ", ".join(f"{name}: {location_percent(rates[name]) if name in rates else ('Sin datos' if spanish else 'No data')}"
+                                for name in individual)
+            label(routes, title, TEXT, True).pack(fill="x", padx=6, pady=(5, 0))
+            label(routes, summary, GOLD).pack(fill="x", padx=6)
+            label(routes, details).pack(fill="x", padx=6, pady=(0, 4))
+
+        for mineral, rows in individual.items():
+            card = tk.Frame(body, bg=PANEL)
+            card.pack(fill="x", padx=8, pady=4)
+            header = tk.Frame(card, bg=PANEL)
+            header.pack(fill="x", padx=6, pady=4)
+            label(header, mineral, ACCENT, True).pack(side="left")
+            tk.Button(header, text="Quitar" if spanish else "Remove",
+                      command=lambda name=mineral: self._remove_comparison_mineral(name),
+                      bg=PANEL_2, fg=TEXT, relief="flat", font=f_ui(9, "bold")).pack(side="right")
+            if not rows:
+                label(card, "Sin datos de aparición." if spanish else "No spawn data.", MUTED).pack(fill="x", padx=6)
+            for method, place, chance in rows:
+                label(card, f"{location_percent(chance)} · {place} · {location_method_label(method)}").pack(fill="x", padx=6, pady=2)
 
     def _build_favorites(self, parent):
         preferences = load_prefs()
