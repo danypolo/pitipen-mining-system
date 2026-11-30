@@ -1,12 +1,9 @@
 {
-  "version": "1.4.5",
+  "version": "1.5.0",
   "changes": [
-    "Sistema de OCR mejorado y más estable",
-    "Añadida sensibilidad configurable del OCR",
-    "Hotkeys globales para calibración",
-    "Eliminado aviso previo al calibrar",
-    "Mejor comportamiento tras Alt+Tab",
-    "Corrección de errores menores"
+    "Ventanas ajustadas al tamaño de pantalla con desplazamiento vertical",
+    "Minerales favoritos con avisos y banner opcional de firmas base",
+    "Pestaña de ubicaciones de minería de UEX"
   ],
-  "url": "https://github.com/danypolo/pitipen-mining-system/releases/latest"
+  "url": "https://github.com/danypolo/pitipen-mining-system#v150"
 }
