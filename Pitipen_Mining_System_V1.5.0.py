@@ -1269,6 +1269,19 @@ UEX_LOCATION_FIELDS = {
 }
 
 
+LOCATION_SYSTEMS = ("Stanton", "Pyro", "Nyx")
+
+
+def location_system_key(name):
+    return re.sub(r"\s+system$", "", (name or "").strip().casefold())
+
+
+def filter_locations_by_system(locations, system):
+    if not system:
+        return locations
+    return [row for row in locations if location_system_key(row[3]) == system]
+
+
 def mineral_locations(commodities, mineral, get_catalog):
     ids_by_endpoint = {endpoint: set() for endpoint in UEX_LOCATION_FIELDS}
     for commodity in commodities:
@@ -1288,7 +1301,8 @@ def mineral_locations(commodities, mineral, get_catalog):
             names = (row.get("star_system_name"), row.get("planet_name"),
                      row.get("moon_name"), row.get("name"))
             path = " / ".join(dict.fromkeys(name for name in names if name))
-            locations.append((endpoint, path or f"ID {location_id}"))
+            system = row.get("name") if endpoint == "star_systems" else row.get("star_system_name")
+            locations.append((endpoint, path or f"ID {location_id}", None, system or ""))
     return sorted(set(locations))
 
 
@@ -1316,7 +1330,7 @@ def wiki_mineral_locations(name, get_commodity):
             chance = row.get("relative_probability_percent")
             if not method or type(chance) not in (int, float) or not 0 <= chance <= 100:
                 chance = None
-            locations.add((method, location, chance))
+            locations.add((method, location, chance, row.get("system") or ""))
     return sorted(locations, key=lambda row: (
         row[2] is None, -(row[2] or 0), row[1].casefold(), row[0]
     ))
@@ -1811,7 +1825,7 @@ class App:
         scanner = tk.Frame(notebook, bg=BG)
         notebook.add(scanner, text="Escáner" if LANG == "es" else "Scanner")
         self.locations_tab = tk.Frame(notebook, bg=BG)
-        notebook.add(self.locations_tab, text="Ubicaciones UEX" if LANG == "es" else "UEX locations")
+        notebook.add(self.locations_tab, text="Ubicaciones" if LANG == "es" else "Locations")
         self._build_locations_tab()
         body = scrollable_frame(scanner)
         mode_frame = tk.Frame(body, bg=BG); mode_frame.pack(fill="x", padx=8, pady=(6,3))
@@ -1898,6 +1912,8 @@ class App:
         self.location_catalogs = {}
         self.wiki_location_cache = {}
         self.location_result = Queue()
+        self.loaded_locations = []
+        self.location_summary = ""
         options = {mineral_name_key(name): name for name in SURFACE_MINING_MATERIALS}
         options.update({key: name for key, (name, _) in favorite_signatures(self.mapping).items()})
         controls = tk.Frame(tab, bg=BG)
@@ -1920,6 +1936,16 @@ class App:
             activebackground=PANEL_2, activeforeground=ACCENT, disabledforeground=MUTED,
             font=f_ui(9, "bold"), relief="solid", bd=1, padx=6, pady=2)
         self.clear_locations_button.pack(side="left", padx=(6, 0))
+        filters = tk.Frame(tab, bg=BG)
+        filters.pack(fill="x", padx=6, pady=(0, 6))
+        tk.Label(filters, text="Sistema" if LANG == "es" else "System",
+                 bg=BG, fg=TEXT, font=f_alt(9)).pack(side="left", padx=(0, 6))
+        self.location_system = ttk.Combobox(
+            filters, values=(("Todos" if LANG == "es" else "All"), *LOCATION_SYSTEMS),
+            state="readonly", width=12, style="Pitipen.TCombobox", font=f_alt(10))
+        self.location_system.current(0)
+        self.location_system.bind("<<ComboboxSelected>>", self._render_filtered_locations)
+        self.location_system.pack(side="left")
         self.location_status = tk.Label(tab, bg=BG, fg=MUTED, anchor="w", wraplength=365,
                                         justify="left", font=f_alt(9))
         self.location_status.pack(fill="x", padx=6)
@@ -1946,8 +1972,10 @@ class App:
 
     def _clear_location_filters(self):
         self.location_mineral.set("")
-        self.location_rows.delete(*self.location_rows.get_children())
-        self.location_status.configure(text="")
+        self.location_system.current(0)
+        self.loaded_locations = []
+        self.location_summary = ""
+        self._render_filtered_locations()
         self.location_button.configure(state="disabled")
 
     def _load_locations(self):
@@ -1955,7 +1983,10 @@ class App:
         self.location_button.configure(state="disabled")
         self.location_mineral.state(["disabled"])
         self.clear_locations_button.configure(state="disabled")
-        self.location_rows.delete(*self.location_rows.get_children())
+        self.loaded_locations = []
+        self.location_summary = ""
+        self._render_filtered_locations()
+        self.location_system.state(["disabled"])
         self.location_status.configure(text="Consultando ubicaciones…" if LANG == "es" else "Loading locations…")
         threading.Thread(target=self._fetch_locations, args=(mineral, load_uex_token()), daemon=True).start()
         self.root.after(100, self._poll_locations)
@@ -2007,7 +2038,7 @@ class App:
                     return rows
 
                 locations = mineral_locations(get_catalog("commodities"), mineral_name_key(mineral), get_catalog)
-            self.location_result.put(([(kind, place, None) for kind, place in locations], "uex", None))
+            self.location_result.put((locations, "uex", None))
         except errors + (UEXMarketError,) as error:
             response = getattr(error, "response", None)
             self.location_result.put(([], "uex", f"HTTP {response.status_code}" if response is not None else "UEX"))
@@ -2021,6 +2052,7 @@ class App:
         self.location_button.configure(state="normal")
         self.location_mineral.state(["!disabled"])
         self.clear_locations_button.configure(state="normal")
+        self.location_system.state(["!disabled"])
         spanish = LANG == "es"
         if error:
             status = f"Consulta fallida ({error})." if spanish else f"Lookup failed ({error})."
@@ -2032,6 +2064,18 @@ class App:
                       if spanish else "UEX · Locations without spawn data.")
         else:
             status = ("No se encontraron ubicaciones." if spanish else "No locations found.")
+        self.loaded_locations = locations
+        self.location_summary = status
+        self._render_filtered_locations()
+
+    def _render_filtered_locations(self, event=None):
+        spanish = LANG == "es"
+        system = self.location_system.get().casefold() if self.location_system.current() > 0 else ""
+        locations = filter_locations_by_system(self.loaded_locations, system)
+        self.location_rows.delete(*self.location_rows.get_children())
+        status = self.location_summary
+        if self.loaded_locations and not locations:
+            status = ("Sin resultados en este sistema." if spanish else "No results in this system.")
         self.location_status.configure(text=status)
         location_types = dict(zip(UEX_LOCATION_FIELDS,
                                   ("Sistema", "Planeta", "Luna", "Punto de interés", "Órbita") if spanish
@@ -2042,7 +2086,7 @@ class App:
             "FPS_Mineables": "A pie" if spanish else "Hand",
             "Harvestables": "Recolección" if spanish else "Harvesting",
         })
-        for kind, location, chance in locations:
+        for kind, location, chance, _system in locations:
             percentage = "—"
             if chance is not None:
                 number = f"{chance:.3f}".rstrip("0").rstrip(".")
