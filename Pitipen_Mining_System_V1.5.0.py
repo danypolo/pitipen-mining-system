@@ -39,6 +39,7 @@ INTERVAL = 0.02
 HISTORY_SIZE = 6
 VOTE_THRESHOLD = 1
 MAX_MULT = 50
+FAVORITE_SIGNATURE_LIMIT = 13
 DETECTION_TTL = 30
 HOLD_LAST_DETECTION = 2.0
 
@@ -1712,6 +1713,9 @@ class App:
                 return
             self.root.attributes("-topmost", False)
             self.root.attributes("-topmost", True)
+            banner = self.favorite_banner_window
+            if banner is not None and banner.state() == "normal":
+                banner.lift()
             self.root.lift()
         except Exception:
             pass
@@ -1918,9 +1922,12 @@ class App:
         selected = preferences.get("__favorite_minerals__", [])
         controls = tk.Frame(parent, bg=BG)
         controls.pack(fill="x", padx=8)
-        dropdown = ttk.Menubutton(controls, text="Minerales favoritos" if LANG == "es" else "Favorite minerals")
+        dropdown = tk.Menubutton(controls, text="Minerales favoritos ▾" if LANG == "es" else "Favorite minerals ▾",
+                                 bg=PANEL, fg=ACCENT, activebackground=PANEL_2, activeforeground=ACCENT,
+                                 font=f_ui(9, "bold"), relief="solid", bd=1, padx=6, pady=2)
         dropdown.pack(side="left")
-        menu = tk.Menu(dropdown, tearoff=False)
+        menu = tk.Menu(dropdown, tearoff=False, bg=PANEL, fg=TEXT,
+                       activebackground=PANEL_2, activeforeground=ACCENT, font=f_alt(10))
         dropdown.configure(menu=menu)
         self.favorite_vars = {}
         for key, (name, _) in sorted(self.favorite_catalog.items()):
@@ -1929,18 +1936,15 @@ class App:
             menu.add_checkbutton(label=name, variable=variable, command=self._save_favorites)
 
         self.banner_enabled = tk.BooleanVar(master=self.root, value=preferences.get("__favorite_banner__", False))
-        ttk.Checkbutton(controls, text="Mostrar firmas" if LANG == "es" else "Show signatures",
-                        variable=self.banner_enabled, command=self._save_favorites).pack(side="left", padx=8)
-        self.favorite_banner_frame = tk.Frame(parent, bg=PANEL)
-        self.favorite_banner_frame.pack(fill="x", padx=8, pady=4)
-        scrollbar = ttk.Scrollbar(self.favorite_banner_frame, orient="vertical")
-        scrollbar.pack(side="right", fill="y")
-        self.favorite_banner = tk.Text(self.favorite_banner_frame, bg=PANEL, fg=GOLD,
-                                       height=6, width=1, wrap="word", font=f_mono(9),
-                                       padx=5, pady=4, state="disabled",
-                                       yscrollcommand=scrollbar.set)
-        scrollbar.configure(command=self.favorite_banner.yview)
-        self.favorite_banner.pack(side="left", fill="x", expand=True)
+        tk.Checkbutton(controls, text="Banner" if LANG == "es" else "Signature banner",
+                       variable=self.banner_enabled, command=self._save_favorites, bg=BG, fg=TEXT,
+                       activebackground=BG, activeforeground=TEXT, selectcolor=PANEL,
+                       font=f_alt(9)).pack(side="left", padx=6)
+        tk.Button(controls, text="Limpiar filtros" if LANG == "es" else "Clear filters",
+                  command=self._clear_favorite_filters, bg=PANEL, fg=ACCENT,
+                  activebackground=PANEL_2, activeforeground=ACCENT, font=f_ui(9, "bold"),
+                  relief="solid", bd=1, padx=6, pady=2).pack(side="left")
+        self.favorite_banner_window = None
         self.alert_banner = tk.Label(parent, bg=PANEL, fg=GREEN, justify="left", anchor="w", wraplength=365)
         self.alert_banner.pack(fill="x", padx=8)
         self.alert_timer = None
@@ -1959,10 +1963,44 @@ class App:
         self.last_favorite_alert = None
         self._render_favorite_banner()
 
+    def _clear_favorite_filters(self):
+        for variable in self.favorite_vars.values():
+            variable.set(False)
+        if self.favorite_popup is not None and self.favorite_popup.winfo_exists():
+            self.favorite_popup.destroy()
+        if self.alert_timer is not None:
+            self.root.after_cancel(self.alert_timer)
+        self._clear_favorite_alert()
+        self._save_favorites()
+
+    def _hide_favorite_banner(self):
+        self.banner_enabled.set(False)
+        self._save_favorites()
+
+    def _build_favorite_banner_window(self):
+        window = tk.Toplevel(self.root)
+        window.withdraw()
+        window.title("Firmas de radar" if LANG == "es" else "Radar signatures")
+        window.configure(bg=PANEL)
+        window.attributes("-topmost", True)
+        window.protocol("WM_DELETE_WINDOW", self._hide_favorite_banner)
+        window.geometry(fit_geometry(self.root, "460x320+55+55"))
+        scrollbar = ttk.Scrollbar(window, orient="vertical")
+        scrollbar.pack(side="right", fill="y")
+        self.favorite_banner = tk.Text(window, bg=PANEL, fg=GOLD, wrap="word",
+                                       font=f_mono(10), relief="flat", borderwidth=0,
+                                       highlightthickness=0, padx=10, pady=8,
+                                       state="disabled", yscrollcommand=scrollbar.set)
+        self.favorite_banner.tag_configure("mineral", foreground=ACCENT, font=f_ui(10, "bold"))
+        scrollbar.configure(command=self.favorite_banner.yview)
+        self.favorite_banner.pack(side="left", fill="both", expand=True)
+        self.favorite_banner_window = window
+
     def _render_favorite_banner(self):
         selected = self._selected_favorites()
         if not (selected and self.banner_enabled.get()):
-            self.favorite_banner_frame.pack_forget()
+            if self.favorite_banner_window is not None:
+                self.favorite_banner_window.withdraw()
             return
 
         values_by_signature = {}
@@ -1970,20 +2008,20 @@ class App:
             for match in matches:
                 values_by_signature.setdefault(match["signature"], set()).add(int(value))
 
-        label = "Firmas de radar posibles" if LANG == "es" else "Possible radar signatures"
-        sections = [label]
+        if self.favorite_banner_window is None:
+            self._build_favorite_banner_window()
+        self.favorite_banner.configure(state="normal")
+        self.favorite_banner.delete("1.0", "end")
         for key in selected:
             name, signatures = self.favorite_catalog[key]
             values = set().union(*(values_by_signature[signature] for signature in signatures))
-            numbers = ", ".join(map(str, sorted(values)))
-            sections.append(f"{name} ({len(values)})\n{numbers}")
-
-        self.favorite_banner_frame.pack(fill="x", padx=8, pady=4, before=self.alert_banner)
-        self.favorite_banner.configure(state="normal")
-        self.favorite_banner.delete("1.0", "end")
-        self.favorite_banner.insert("1.0", "\n\n".join(sections))
+            numbers = ", ".join(map(str, sorted(values)[:FAVORITE_SIGNATURE_LIMIT]))
+            self.favorite_banner.insert("end", name + "\n", "mineral")
+            self.favorite_banner.insert("end", numbers + "\n\n")
         self.favorite_banner.configure(state="disabled")
         self.favorite_banner.yview_moveto(0)
+        if self.favorite_banner_window.state() == "withdrawn":
+            self.favorite_banner_window.deiconify()
 
     def _notify_favorites(self, value, matches):
         signatures = {match["signature"] for match in matches}
