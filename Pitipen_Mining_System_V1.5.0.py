@@ -18,6 +18,7 @@ import re
 import sqlite3
 import threading
 import time
+import traceback
 import webbrowser
 from pathlib import Path
 from queue import Empty, Queue
@@ -869,7 +870,7 @@ def radar_baseline_angle(detail, x, y, width, height, digit_angle):
         return None
 
     candidates = []
-    for x1, y1, x2, y2 in lines[:, 0].tolist():
+    for x1, y1, x2, y2 in np.asarray(lines).reshape(-1, 4).tolist():
         if x1 > x2:
             x1, y1, x2, y2 = x2, y2, x1, y1
         dx, dy = x2 - x1, y2 - y1
@@ -893,7 +894,10 @@ def radar_number_crops(img):
     brightness = np.max(img, axis=2)
     detail = cv2.morphologyEx(brightness, cv2.MORPH_TOPHAT, np.ones((11, 11), np.uint8))
     joined = cv2.dilate((detail >= 35).astype(np.uint8), np.ones((2, 3), np.uint8))
-    _, labels, components, _ = cv2.connectedComponentsWithStats(joined)
+    connected = cv2.connectedComponentsWithStats(joined)
+    if connected is None or connected[1] is None or connected[2] is None:
+        return []
+    _, labels, components, _ = connected
     candidates = []
     image_height, image_width = img.shape[:2]
     for index, (x, y, width, height, area) in enumerate(components[1:], 1):
@@ -902,10 +906,14 @@ def radar_number_crops(img):
         if area < 0.24 * width * height:
             continue
         points = cv2.findNonZero((labels[y:y + height, x:x + width] == index).astype(np.uint8))
-        vx, vy = cv2.fitLine(points, cv2.DIST_L2, 0, 0.01, 0.01).ravel()[:2]
-        digit_angle = float((np.degrees(np.arctan2(vy, vx)) + 90) % 180 - 90)
-        if abs(digit_angle) > 40:
-            continue
+        digit_angle = 0.0
+        if points is not None and len(points) >= 2:
+            line = cv2.fitLine(points, cv2.DIST_L2, 0, 0.01, 0.01)
+            if line is not None:
+                vx, vy = np.asarray(line).reshape(-1)[:2]
+                angle = float((np.degrees(np.arctan2(vy, vx)) + 90) % 180 - 90)
+                if abs(angle) <= 40:
+                    digit_angle = angle
 
         pad = max(1, height // 8)
         crop = img[max(0, y - pad):min(image_height, y + height + pad),
@@ -3139,7 +3147,7 @@ class App:
                 time.sleep(INTERVAL)
             except Exception as e:
                 err = str(e)
-                _ocr_log(f"[monitor_loop] excepción: {err}")
+                _ocr_log(f"[monitor_loop] excepción:\n{traceback.format_exc()}")
                 self._ui_call(lambda err=err: _safe_widget_call(self.info_label, lambda: self.info_label.config(text=f"{T('ocr_error')} {err}", fg=RED)))
                 time.sleep(0.2)
 
