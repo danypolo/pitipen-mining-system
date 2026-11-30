@@ -1707,19 +1707,24 @@ class App:
         except Exception:
             pass
 
-    def _keep_window_alive(self):
+    def _minimize_overlay(self):
+        self.root.overrideredirect(False)
         try:
-            if not self.running or self.root is None or int(self.root.winfo_exists()) != 1:
-                return
-            self.root.attributes("-topmost", False)
+            self.root.iconify()
+        except tk.TclError:
+            self.root.overrideredirect(True)
+            return
+        self.overlay_minimized = True
+
+    def _restore_overlay_frame(self, event):
+        if event.widget is self.root and self.overlay_minimized and self.root.state() == "normal":
+            self.overlay_minimized = False
+            self.root.after_idle(self._restore_overlay_frame_style)
+
+    def _restore_overlay_frame_style(self):
+        if self.running and not self.overlay_minimized:
+            self.root.overrideredirect(True)
             self.root.attributes("-topmost", True)
-            banner = self.favorite_banner_window
-            if banner is not None and banner.state() == "normal":
-                banner.lift()
-            self.root.lift()
-        except Exception:
-            pass
-        self._ui_after(1200, self._keep_window_alive)
 
     def _calibrate_from_overlay(self):
         try:
@@ -1751,8 +1756,8 @@ class App:
         self.hotkeys = GlobalHotkeyManager()
 
         self.root = tk.Tk(); self.root.title(T("app_title")); self.root.configure(bg=BG); self.root.attributes("-topmost", True); self.root.geometry(fit_geometry(self.root, load_overlay_geometry())); self.root.overrideredirect(True); _load_icon(self.root)
-        try: self.root.attributes("-alpha", 0.85)
-        except Exception: pass
+        self.overlay_minimized = False
+        self.root.bind("<Map>", self._restore_overlay_frame)
         self._drag_x = 0; self._drag_y = 0
         self._resize_start_x = 0; self._resize_start_y = 0; self._resize_start_w = 0; self._resize_start_h = 0
 
@@ -1761,6 +1766,8 @@ class App:
         self.lbl_overlay_title = tk.Label(top, text=f"{T('app_title').upper()} · {APP_VERSION_LABEL}", bg=PANEL_2, fg=ACCENT, font=f_ui(10, "bold")); self.lbl_overlay_title.pack(side="left", padx=8)
         tk.Button(top, text="↻", bg=PANEL_2, fg=TEXT, relief="flat", command=self.reset_detection, font=f_ui(10, "bold")).pack(side="right", padx=2)
         tk.Button(top, text="×", bg=PANEL_2, fg=RED, relief="flat", command=self.close, font=f_ui(11, "bold")).pack(side="right", padx=2)
+        tk.Button(top, text="−", bg=PANEL_2, fg=TEXT, relief="flat",
+                  command=self._minimize_overlay, font=f_ui(11, "bold")).pack(side="right", padx=2)
         tk.Button(top, text="≡", bg=PANEL_2, fg=TEXT, relief="flat", command=self.back_to_menu, font=f_ui(10, "bold")).pack(side="right", padx=2)
 
         grip = tk.Label(self.root, text="◢", bg=BG, fg=BORDER, font=f_mono(10), cursor="size_nw_se")
@@ -1768,7 +1775,8 @@ class App:
         grip.bind("<ButtonPress-1>", self._start_resize)
         grip.bind("<B1-Motion>", self._do_resize)
 
-        notebook = ttk.Notebook(self.root)
+        self._configure_overlay_styles()
+        notebook = ttk.Notebook(self.root, style="Pitipen.TNotebook")
         notebook.pack(fill="both", expand=True)
         scanner = tk.Frame(notebook, bg=BG)
         notebook.add(scanner, text="Escáner" if LANG == "es" else "Scanner")
@@ -1823,10 +1831,37 @@ class App:
         self._register_app_hotkeys()
         self._ui_after(200, self._ensure_overlay_height)
         self._ui_after(500, self._cleanup_old_detections)
-        self._ui_after(1200, self._keep_window_alive)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.root.bind("<Alt-F4>", lambda event: self.close())
         self.root.mainloop()
+
+    def _configure_overlay_styles(self):
+        style = ttk.Style(self.root)
+        style.theme_use("clam")
+        style.configure("Pitipen.TNotebook", background=BG, borderwidth=0)
+        style.configure("Pitipen.TNotebook.Tab", background=PANEL, foreground=TEXT,
+                        font=f_ui(9, "bold"), padding=(10, 6))
+        style.map("Pitipen.TNotebook.Tab", background=[("selected", PANEL_2)],
+                  foreground=[("selected", ACCENT)])
+        style.configure("Pitipen.TCombobox", background=PANEL, fieldbackground=PANEL,
+                        foreground=TEXT, arrowcolor=ACCENT, bordercolor=BORDER)
+        style.map("Pitipen.TCombobox", fieldbackground=[("readonly", PANEL), ("disabled", BG)],
+                  foreground=[("disabled", MUTED), ("readonly", TEXT)], selectbackground=[("readonly", PANEL)],
+                  selectforeground=[("readonly", TEXT)])
+        self.root.option_add("*TCombobox*Listbox.background", PANEL)
+        self.root.option_add("*TCombobox*Listbox.foreground", TEXT)
+        self.root.option_add("*TCombobox*Listbox.selectBackground", ACCENT)
+        self.root.option_add("*TCombobox*Listbox.selectForeground", BG)
+        self.root.option_add("*TCombobox*Listbox.font", f_alt(10))
+        style.configure("Pitipen.Treeview", background=PANEL, fieldbackground=PANEL, foreground=TEXT,
+                        font=f_alt(10), rowheight=25, borderwidth=0)
+        style.configure("Pitipen.Treeview.Heading", background=PANEL_2, foreground=ACCENT,
+                        font=f_ui(9, "bold"), bordercolor=BORDER)
+        style.map("Pitipen.Treeview", background=[("selected", ACCENT)], foreground=[("selected", BG)])
+        style.map("Pitipen.Treeview.Heading", background=[("active", PANEL)])
+        style.configure("Pitipen.Vertical.TScrollbar", background=PANEL, troughcolor=BG,
+                        bordercolor=BORDER, arrowcolor=TEXT, lightcolor=PANEL, darkcolor=PANEL)
+        style.map("Pitipen.Vertical.TScrollbar", background=[("active", BORDER)])
 
     def _build_locations_tab(self):
         tab = self.locations_tab
@@ -1834,20 +1869,26 @@ class App:
         self.location_result = Queue()
         options = {mineral_name_key(name): name for name in SURFACE_MINING_MATERIALS}
         options.update({key: name for key, (name, _) in favorite_signatures(self.mapping).items()})
-        controls = ttk.Frame(tab)
+        controls = tk.Frame(tab, bg=BG)
         controls.pack(fill="x", padx=6, pady=6)
         names = sorted(options.values(), key=str.casefold)
-        self.location_mineral = ttk.Combobox(controls, values=names, state="readonly")
+        self.location_mineral = ttk.Combobox(controls, values=names, state="readonly",
+                                             style="Pitipen.TCombobox", font=f_alt(10))
         self.location_mineral.current(0)
         self.location_mineral.pack(side="left", fill="x", expand=True)
-        self.location_button = ttk.Button(controls, text="Consultar" if LANG == "es" else "Look up",
-                                          command=self._load_locations)
+        self.location_button = tk.Button(controls, text="Consultar" if LANG == "es" else "Look up",
+                                         command=self._load_locations, bg=PANEL, fg=ACCENT,
+                                         activebackground=PANEL_2, activeforeground=ACCENT,
+                                         disabledforeground=MUTED, font=f_ui(9, "bold"),
+                                         relief="solid", bd=1, padx=6, pady=2)
         self.location_button.pack(side="right", padx=(6, 0))
-        self.location_status = tk.Label(tab, bg=BG, fg=TEXT, anchor="w", wraplength=365, justify="left")
+        self.location_status = tk.Label(tab, bg=BG, fg=MUTED, anchor="w", wraplength=365,
+                                        justify="left", font=f_alt(9))
         self.location_status.pack(fill="x", padx=6)
-        table = ttk.Frame(tab)
+        table = tk.Frame(tab, bg=BG)
         table.pack(fill="both", expand=True, padx=6, pady=6)
-        self.location_rows = ttk.Treeview(table, columns=("type", "location", "chance"), show="headings")
+        self.location_rows = ttk.Treeview(table, columns=("type", "location", "chance"),
+                                          show="headings", style="Pitipen.Treeview")
         columns = [
             ("type", "Tipo" if LANG == "es" else "Type", 72),
             ("location", "Ubicación" if LANG == "es" else "Location", 220),
@@ -1856,14 +1897,15 @@ class App:
         for key, label, width in columns:
             self.location_rows.heading(key, text=label)
             self.location_rows.column(key, width=width, stretch=key == "location")
-        scrollbar = ttk.Scrollbar(table, orient="vertical", command=self.location_rows.yview)
+        scrollbar = ttk.Scrollbar(table, orient="vertical", command=self.location_rows.yview,
+                                  style="Pitipen.Vertical.TScrollbar")
         self.location_rows.configure(yscrollcommand=scrollbar.set)
         scrollbar.pack(side="right", fill="y")
         self.location_rows.pack(side="left", fill="both", expand=True)
 
     def _load_locations(self):
         mineral = mineral_name_key(self.location_mineral.get())
-        self.location_button.state(["disabled"])
+        self.location_button.configure(state="disabled")
         self.location_mineral.state(["disabled"])
         self.location_rows.delete(*self.location_rows.get_children())
         self.location_status.configure(text="Consultando UEX…" if LANG == "es" else "Loading UEX data…")
@@ -1901,7 +1943,7 @@ class App:
         except Empty:
             self.root.after(100, self._poll_locations)
             return
-        self.location_button.state(["!disabled"])
+        self.location_button.configure(state="normal")
         self.location_mineral.state(["!disabled"])
         if error:
             status = f"Consulta fallida ({error})." if LANG == "es" else f"Lookup failed ({error})."
