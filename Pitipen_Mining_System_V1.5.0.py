@@ -1221,6 +1221,8 @@ def scrollable_frame(parent):
     canvas.bind("<Configure>", lambda event: canvas.itemconfigure(window, width=event.width))
     def scroll(event):
         widget = event.widget
+        if isinstance(widget, tk.Text):
+            return
         while widget is not None and widget not in (wrapper, parent):
             widget = widget.master
         if widget is wrapper:
@@ -1929,8 +1931,16 @@ class App:
         self.banner_enabled = tk.BooleanVar(master=self.root, value=preferences.get("__favorite_banner__", False))
         ttk.Checkbutton(controls, text="Mostrar firmas" if LANG == "es" else "Show signatures",
                         variable=self.banner_enabled, command=self._save_favorites).pack(side="left", padx=8)
-        self.favorite_banner = tk.Label(parent, bg=PANEL, fg=GOLD, justify="left", anchor="w", wraplength=365)
-        self.favorite_banner.pack(fill="x", padx=8, pady=4)
+        self.favorite_banner_frame = tk.Frame(parent, bg=PANEL)
+        self.favorite_banner_frame.pack(fill="x", padx=8, pady=4)
+        scrollbar = ttk.Scrollbar(self.favorite_banner_frame, orient="vertical")
+        scrollbar.pack(side="right", fill="y")
+        self.favorite_banner = tk.Text(self.favorite_banner_frame, bg=PANEL, fg=GOLD,
+                                       height=6, width=1, wrap="word", font=f_mono(9),
+                                       padx=5, pady=4, state="disabled",
+                                       yscrollcommand=scrollbar.set)
+        scrollbar.configure(command=self.favorite_banner.yview)
+        self.favorite_banner.pack(side="left", fill="x", expand=True)
         self.alert_banner = tk.Label(parent, bg=PANEL, fg=GREEN, justify="left", anchor="w", wraplength=365)
         self.alert_banner.pack(fill="x", padx=8)
         self.alert_timer = None
@@ -1952,15 +1962,28 @@ class App:
     def _render_favorite_banner(self):
         selected = self._selected_favorites()
         if not (selected and self.banner_enabled.get()):
-            self.favorite_banner.configure(text="", height=0, padx=0, pady=0)
+            self.favorite_banner_frame.pack_forget()
             return
-        lines = []
+
+        values_by_signature = {}
+        for value, matches in self.lookup.items():
+            for match in matches:
+                values_by_signature.setdefault(match["signature"], set()).add(int(value))
+
+        label = "Firmas de radar posibles" if LANG == "es" else "Possible radar signatures"
+        sections = [label]
         for key in selected:
             name, signatures = self.favorite_catalog[key]
-            numbers = ", ".join(map(str, sorted(signatures)))
-            lines.append(f"{name} · {numbers}")
-        label = "Firmas base (× cantidad)" if LANG == "es" else "Base signatures (× count)"
-        self.favorite_banner.configure(text=label + "\n" + "\n".join(lines), padx=5, pady=4)
+            values = set().union(*(values_by_signature[signature] for signature in signatures))
+            numbers = ", ".join(map(str, sorted(values)))
+            sections.append(f"{name} ({len(values)})\n{numbers}")
+
+        self.favorite_banner_frame.pack(fill="x", padx=8, pady=4, before=self.alert_banner)
+        self.favorite_banner.configure(state="normal")
+        self.favorite_banner.delete("1.0", "end")
+        self.favorite_banner.insert("1.0", "\n\n".join(sections))
+        self.favorite_banner.configure(state="disabled")
+        self.favorite_banner.yview_moveto(0)
 
     def _notify_favorites(self, value, matches):
         signatures = {match["signature"] for match in matches}
