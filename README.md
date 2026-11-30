@@ -1,5 +1,15 @@
 ## 🇪🇸 Español
 
+## v1.5.0
+
+- Menú y superposición adaptados al tamaño de pantalla, con desplazamiento vertical.
+- Selección múltiple de minerales favoritos, aviso emergente ante coincidencias y banner opcional con las firmas base. El escáner sigue mostrando las demás detecciones de los modos activos.
+- Nueva pestaña **Ubicaciones UEX**. Selecciona un mineral y pulsa **Consultar**. La probabilidad de aparición se muestra como «—» porque el catálogo UEX consultado no la incluye.
+
+Esta actualización está disponible como código fuente. Ejecuta `python Pitipen_Mining_System_V1.5.0.py` con Python, Tkinter y Tesseract instalados y con `Minerales.csv` en la misma carpeta. Instala las dependencias de Python con `python -m pip install opencv-python mss numpy pytesseract requests keyboard`.
+
+La validación dentro del juego en Windows y el ajuste del OCR para fondos planetarios están pendientes.
+
 ## v1.4 — Mejoras de usabilidad, OCR y sistema
 
 **Fecha de lanzamiento:** Abril 2026  
@@ -61,6 +71,16 @@ Si te gusta este proyecto y quieres apoyarlo:
 ---
 
 ## 🇬🇧 English
+
+## v1.5.0
+
+- Screen-aware menu and overlay sizing with vertical scrolling.
+- Multi-select mineral favorites, a pop-up for possible matches, and an optional base-signature banner. The scanner continues to show other detections for active modes.
+- New **UEX locations** tab. Select a mineral and click **Look up**. Spawn chance appears as “—” because the queried UEX catalog does not provide it.
+
+This update is available as source code. Run `python Pitipen_Mining_System_V1.5.0.py` with Python, Tkinter, and Tesseract installed and `Minerales.csv` in the same folder. Install the Python dependencies with `python -m pip install opencv-python mss numpy pytesseract requests keyboard`.
+
+In-game testing on Windows and OCR tuning for planetary backgrounds are pending.
 
 ## v1.4 — Usability, OCR and system improvements
 
