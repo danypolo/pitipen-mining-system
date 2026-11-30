@@ -853,7 +853,53 @@ def _run_tesseract(proc, config):
 #  - Los errores de Tesseract se registran en ocr_debug.log en lugar de
 #    silenciarse con "except: pass".
 # ---------------------------------------------------------------------------
+def radar_marker_crops(img):
+    blue, green, red = cv2.split(img)
+    orange = ((red > 170) & (green > 65) & (green < 150) & (blue < 100) &
+              (red.astype(np.int16) - green > 65))
+    joined = cv2.dilate(orange.astype(np.uint8), np.ones((2, 3), np.uint8))
+    _, _, components, _ = cv2.connectedComponentsWithStats(joined)
+    candidates = []
+    for x, y, width, height, area in components[1:]:
+        if not (8 <= height <= 48 and 0.55 * height <= width <= 1.2 * height):
+            continue
+        if not 0.35 <= area / (width * height) <= 0.90:
+            continue
+        left = x + width
+        top = y + height // 7
+        bottom = min(img.shape[0], y + height + 1)
+        right = min(img.shape[1], left + 3 * height)
+        bright = np.count_nonzero(green[top:bottom, left:right] > 140, axis=0)
+        columns = np.flatnonzero(bright >= 2)
+        if len(columns) < 0.7 * height or columns[0] > height // 2:
+            continue
+        gaps = np.flatnonzero(np.diff(columns) > max(3, height // 3))
+        last = columns[gaps[0]] if len(gaps) else columns[-1]
+        if last - columns[0] >= 0.8 * height:
+            crop = img[top:bottom, left:min(right, left + last + 2)]
+            candidates.append((area, crop))
+    return [crop for _, crop in sorted(candidates, key=lambda candidate: -candidate[0])[:3]]
+
+
+def read_radar_area(img, lookup, active_modes):
+    for crop in radar_marker_crops(img):
+        for channel in (crop[:, :, 1], crop[:, :, 0], crop[:, :, 2]):
+            enlarged = cv2.resize(channel, None, fx=8, fy=8, interpolation=cv2.INTER_CUBIC)
+            contrast = cv2.normalize(enlarged, None, 0, 255, cv2.NORM_MINMAX)
+            prepared = cv2.copyMakeBorder(255 - contrast, 16, 16, 16, 16, cv2.BORDER_CONSTANT, value=255)
+            text = pytesseract.image_to_string(
+                prepared, config="--psm 7 -c tessedit_char_whitelist=0123456789,.").strip()
+            if not re.fullmatch(r"[0-9]{3,6}|[0-9]{1,3}[,.][0-9]{3}", text):
+                continue
+            value = text.replace(",", "").replace(".", "")
+            if value in lookup and allowed_by_modes(int(value), lookup, active_modes):
+                return value
+    return None
+
+
 def read_number(img, lookup, active_modes):
+    if img.shape[0] >= 55 and img.shape[1] >= 100:
+        return read_radar_area(img, lookup, active_modes)
     img = crop_to_number(img)
     processed_versions = [
         preprocess_bright(img),
@@ -1853,15 +1899,20 @@ class App:
             self.root.attributes("-topmost", True)
 
     def _calibrate_from_overlay(self):
+        if self.selecting_radar_area:
+            return
+        self.selecting_radar_area = True
         try:
             self.root.withdraw()
             selector = RegionSelector(self.root)
             if selector.result:
-                self.region = selector.result
                 CONFIG_FILE.write_text(json.dumps(selector.result, indent=2), encoding="utf-8")
-                self._show_overlay()
+                self.region = selector.result
+                self.reset_detection()
         except Exception as e:
-            self._ui_call(lambda err=str(e): _safe_widget_call(self.info_label, lambda: self.info_label.config(text=f"{T('ocr_error')} {err}", fg=RED)))
+            self.info_label.config(text=f"{T('ocr_error')} {e}", fg=RED)
+        finally:
+            self.selecting_radar_area = False
             self._show_overlay()
 
     def _register_app_hotkeys(self):
@@ -1895,6 +1946,10 @@ class App:
         tk.Button(top, text="−", bg=PANEL_2, fg=TEXT, relief="flat",
                   command=self._minimize_overlay, font=f_ui(11, "bold")).pack(side="right", padx=2)
         tk.Button(top, text="≡", bg=PANEL_2, fg=TEXT, relief="flat", command=self.back_to_menu, font=f_ui(10, "bold")).pack(side="right", padx=2)
+
+        tk.Button(top, text="Zona" if LANG == "es" else "Area", bg=PANEL_2, fg=ACCENT,
+                  relief="flat", command=self._calibrate_from_overlay,
+                  font=f_ui(9, "bold")).pack(side="right", padx=2)
 
         grip = tk.Label(self.root, text="◢", bg=BG, fg=BORDER, font=f_mono(10), cursor="size_nw_se")
         grip.pack(side="bottom", anchor="se", padx=2, pady=1)
@@ -1956,6 +2011,7 @@ class App:
         self.market_error = tk.Label(self.market_frame, text="", bg=BG, fg=RED, font=f_alt(8), anchor="w", justify="left", wraplength=680); self.market_error.pack(fill="x", pady=(0,4))
         self.market_cards = tk.Frame(self.market_frame, bg=BG); self.market_cards.pack(fill="both", expand=True)
 
+        self.selecting_radar_area = False
         self.monitor_thread = threading.Thread(target=self._monitor_loop, daemon=True); self.monitor_thread.start()
         self._register_app_hotkeys()
         self._ui_after(200, self._ensure_overlay_height)
@@ -2992,8 +3048,14 @@ class App:
     def _monitor_loop(self):
         while self.running:
             try:
-                img = capture_region(self.region)
+                if self.selecting_radar_area:
+                    time.sleep(INTERVAL)
+                    continue
+                region = self.region
+                img = capture_region(region)
                 raw = read_number(img, self.lookup, self.active_modes)
+                if self.selecting_radar_area or region is not self.region:
+                    continue
                 self.history.append(raw)
                 if len(self.history) > HISTORY_SIZE: self.history.pop(0)
                 valid = [v for v in self.history if v is not None]
@@ -3014,7 +3076,7 @@ class App:
                     self._ui_call(lambda c=candidate: _safe_widget_call(self.info_label, lambda: self.info_label.config(text=f"{T('invalid_fast_read')} {c}", fg=GOLD)))
                     time.sleep(INTERVAL); continue
                 if candidate != self.confirmed_value:
-                    self._ui_call(lambda c=candidate, m=matches: self._accept_detection(c, m))
+                    self._ui_call(lambda c=candidate, m=matches, r=region: self._accept_detection(c, m) if r is self.region and not self.selecting_radar_area else None)
                 else:
                     self.last_seen_time = time.time()
                 time.sleep(INTERVAL)
