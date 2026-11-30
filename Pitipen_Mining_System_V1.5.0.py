@@ -1332,6 +1332,28 @@ def location_percent(chance):
     return (number.replace(".", ",") if LANG == "es" else number) + " %"
 
 
+def rank_refineries(reports, mineral, system):
+    mineral_key = mineral_name_key(mineral)
+    stations = {}
+    for row in reports:
+        if mineral_name_key(row.get("commodity_name") or "") != mineral_key:
+            continue
+        system_name = row.get("star_system_name") or ""
+        if system and location_system_key(system_name) != system:
+            continue
+        bonus = row.get("value")
+        station = (row.get("space_station_name") or row.get("outpost_name") or
+                   row.get("city_name") or row.get("terminal_name"))
+        if not station or type(bonus) not in (int, float):
+            continue
+        key = (system_name, station)
+        report = (row.get("date_modified") or 0, row.get("id") or 0, bonus)
+        if key not in stations or report[:2] > stations[key][:2]:
+            stations[key] = report
+    ranked = [(station, system_name, report[2]) for (system_name, station), report in stations.items()]
+    return sorted(ranked, key=lambda row: (-row[2], row[0].casefold(), row[1]))[:3]
+
+
 def mineral_locations(commodities, mineral, get_catalog):
     ids_by_endpoint = {endpoint: set() for endpoint in UEX_LOCATION_FIELDS}
     for commodity in commodities:
@@ -1965,6 +1987,11 @@ class App:
         self.location_catalogs = {}
         self.wiki_location_cache = {}
         self.location_result = Queue()
+        self.refinery_cache = None
+        self.refinery_request = None
+        self.refinery_reports = None
+        self.refinery_mineral = None
+        self.refinery_error = False
         self.loaded_locations = []
         self.location_summary = ""
         self.loaded_mineral = None
@@ -2013,6 +2040,12 @@ class App:
         self.location_status = tk.Label(tab, bg=BG, fg=MUTED, anchor="w", wraplength=365,
                                         justify="left", font=f_alt(9))
         self.location_status.pack(fill="x", padx=6)
+        self.refinery_panel = tk.LabelFrame(tab, text="Mejores refinerías · UEX" if LANG == "es" else "Best refineries · UEX",
+                                           bg=PANEL, fg=ACCENT, font=f_ui(9, "bold"),
+                                           bd=1, relief="groove")
+        self.refinery_text = tk.Label(self.refinery_panel, bg=PANEL, fg=TEXT, font=f_alt(9),
+                                      anchor="w", justify="left", wraplength=365)
+        self.refinery_text.pack(fill="x", padx=6, pady=4)
         table = tk.Frame(tab, bg=BG)
         table.pack(fill="both", expand=True, padx=6, pady=6)
         self.location_rows = ttk.Treeview(table, columns=("type", "location", "chance"),
@@ -2043,6 +2076,7 @@ class App:
 
     def _change_location_system(self, event=None):
         self._render_filtered_locations()
+        self._render_refineries()
         self._render_comparison()
 
     def _add_comparison_mineral(self):
@@ -2062,6 +2096,8 @@ class App:
         self.loaded_locations = []
         self.loaded_mineral = None
         self.location_summary = ""
+        self.refinery_request = None
+        self.refinery_mineral = None
         self._change_location_system()
         self.location_button.configure(state="disabled")
         self._update_add_mineral_button()
@@ -2078,8 +2114,75 @@ class App:
         self._render_filtered_locations()
         self.location_system.state(["disabled"])
         self.location_status.configure(text="Consultando ubicaciones…" if LANG == "es" else "Loading locations…")
-        threading.Thread(target=self._fetch_locations, args=(mineral, load_uex_token()), daemon=True).start()
+        token = load_uex_token()
+        threading.Thread(target=self._fetch_locations, args=(mineral, token), daemon=True).start()
+        self._load_refineries(mineral, token)
         self.root.after(100, self._poll_locations, mineral, add_to_comparison)
+
+    def _load_refineries(self, mineral, token):
+        self.refinery_mineral = mineral
+        self.refinery_reports = None
+        self.refinery_error = False
+        result = Queue()
+        self.refinery_request = result
+        self._render_refineries()
+        threading.Thread(target=self._fetch_refineries, args=(result, token), daemon=True).start()
+        self.root.after(100, self._poll_refineries, result)
+
+    def _fetch_refineries(self, result, token):
+        cached = self.refinery_cache
+        if cached is not None and time.monotonic() - cached[0] < UEX_CACHE_TTL:
+            result.put((cached[1], False))
+            return
+
+        headers = {"Accept": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        try:
+            response = requests.get("https://api.uexcorp.uk/2.0/refineries_yields",
+                                    headers=headers, timeout=UEX_HTTP_TIMEOUT)
+            response.raise_for_status()
+            payload = response.json()
+            if payload.get("status") != "ok" or not isinstance(payload.get("data"), list):
+                raise UEXMarketError("Unexpected UEX refinery response")
+            reports = payload["data"]
+            self.refinery_cache = (time.monotonic(), reports)
+            result.put((reports, False))
+        except (requests.RequestException, ValueError, AttributeError, UEXMarketError):
+            result.put(([], True))
+
+    def _poll_refineries(self, result):
+        if self.refinery_request is not result:
+            return
+        try:
+            self.refinery_reports, self.refinery_error = result.get_nowait()
+        except Empty:
+            self.root.after(100, self._poll_refineries, result)
+            return
+        self._render_refineries()
+
+    def _render_refineries(self):
+        if self.refinery_mineral is None:
+            self.refinery_panel.pack_forget()
+            return
+        self.refinery_panel.pack(fill="x", padx=6, pady=(2, 0), after=self.location_status)
+        spanish = LANG == "es"
+        if self.refinery_reports is None:
+            text = "Consultando rendimientos…" if spanish else "Loading refinery yields…"
+        elif self.refinery_error:
+            text = "No se pudo consultar UEX." if spanish else "Could not load UEX data."
+        else:
+            system = self.location_system_var.get()
+            system = system.casefold() if system in LOCATION_SYSTEMS else ""
+            ranked = rank_refineries(self.refinery_reports, self.refinery_mineral, system)
+            if ranked:
+                lines = [f"{bonus:+g} %  ·  {station} ({system_name})" if system_name
+                         else f"{bonus:+g} %  ·  {station}" for station, system_name, bonus in ranked]
+                text = "\n".join(lines)
+            else:
+                text = ("Sin datos de rendimiento para este mineral en el filtro actual." if spanish
+                        else "No refinery yield data for this mineral under the current filter.")
+        self.refinery_text.configure(text=text)
 
     def _fetch_wiki_locations(self, name):
         cached = self.wiki_location_cache.get(name)
