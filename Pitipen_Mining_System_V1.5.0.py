@@ -1408,6 +1408,14 @@ def wiki_mineral_locations(name, get_commodity):
     ))
 
 
+def destroy_application_window(root):
+    # Tcl keeps scheduled events after Tk destroys the widgets and their commands.
+    # Each Pitipen window owns its own interpreter, including its popups.
+    for timer in root.tk.splitlist(root.tk.call("after", "info")):
+        root.after_cancel(timer)
+    root.destroy()
+
+
 class Menu:
     def __init__(self):
         global LANG
@@ -1486,6 +1494,8 @@ class Menu:
         self.btn_history_save = tk.Button(history_row, text=T("save"), bg=PANEL, fg=ACCENT, relief="solid", bd=1,
                                   highlightbackground=BORDER, font=f_ui(9, "bold"), command=self.save_history_setting)
         self.btn_history_save.pack(side="left")
+        self.lbl_history_status = tk.Label(history_row, text="", bg=BG, fg=MUTED, font=f_alt(9))
+        self.lbl_history_status.pack(side="left", padx=(8, 0))
         ocr_row = tk.Frame(body, bg=BG)
         ocr_row.pack(fill="x", padx=16, pady=(0, 8))
         self.lbl_ocr_sensitivity = tk.Label(ocr_row, text=T("ocr_sensitivity"), bg=BG, fg=TEXT, font=f_alt(10, "bold"))
@@ -1553,7 +1563,7 @@ class Menu:
             self.hotkeys.stop()
         except Exception:
             pass
-        self.root.destroy()
+        destroy_application_window(self.root)
 
     def _start_update_check(self):
         threading.Thread(target=self._check_for_updates_worker, daemon=True).start()
@@ -1792,8 +1802,8 @@ class Menu:
         if not CONFIG_FILE.exists(): messagebox.showwarning(T("calibrate_zone"), T("calibration_hint")); return
         modes = self.get_selected_modes(); save_selected_modes(modes)
         region = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-        self.hotkeys.stop()
-        self.root.destroy(); App(region, self.mapping, modes)
+        self.close_menu()
+        App(region, self.mapping, modes)
 
 
 class App:
@@ -2413,8 +2423,6 @@ class App:
     def _clear_favorite_filters(self):
         for variable in self.favorite_vars.values():
             variable.set(False)
-        if self.favorite_popup is not None and self.favorite_popup.winfo_exists():
-            self.favorite_popup.destroy()
         if self.alert_timer is not None:
             self.root.after_cancel(self.alert_timer)
         self._clear_favorite_alert()
@@ -2499,11 +2507,13 @@ class App:
         y = min(self.root.winfo_y() + 36, popup.winfo_screenheight() - popup.winfo_reqheight() - 40)
         popup.geometry(f"+{max(0, x)}+{max(0, y)}")
         popup.deiconify()
-        popup.after(3600, popup.destroy)
         self.alert_timer = self.root.after(3600, self._clear_favorite_alert)
 
     def _clear_favorite_alert(self):
         self.alert_timer = None
+        if self.favorite_popup is not None and self.favorite_popup.winfo_exists():
+            self.favorite_popup.destroy()
+        self.favorite_popup = None
         self.alert_banner.configure(text="")
 
     def _start_drag(self, event): self._drag_x = event.x; self._drag_y = event.y
@@ -2618,24 +2628,18 @@ class App:
         self._ui_after(10, self._ensure_overlay_height)
 
     def close(self):
+        if self.root is None:
+            return
         self.running = False
         try: self.hotkeys.stop()
         except Exception: pass
         try: save_overlay_geometry(self.root.geometry())
         except Exception: pass
-        try: self.root.destroy()
-        except Exception: pass
+        destroy_application_window(self.root)
         self.root = None
 
     def back_to_menu(self):
-        self.running = False
-        try: self.hotkeys.stop()
-        except Exception: pass
-        try: save_overlay_geometry(self.root.geometry())
-        except Exception: pass
-        try: self.root.destroy()
-        except Exception: pass
-        self.root = None
+        self.close()
         Menu()
 
     def _cleanup_old_detections(self):
