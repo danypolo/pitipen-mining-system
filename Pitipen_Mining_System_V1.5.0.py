@@ -853,40 +853,35 @@ def _run_tesseract(proc, config):
 #  - Los errores de Tesseract se registran en ocr_debug.log en lugar de
 #    silenciarse con "except: pass".
 # ---------------------------------------------------------------------------
-def radar_marker_crops(img):
-    blue, green, red = cv2.split(img)
-    orange = ((red > 170) & (green > 65) & (green < 150) & (blue < 100) &
-              (red.astype(np.int16) - green > 65))
-    joined = cv2.dilate(orange.astype(np.uint8), np.ones((2, 3), np.uint8))
+def radar_number_crops(img):
+    # The brightest channel retains saturated HUD text of any hue.
+    brightness = np.max(img, axis=2)
+    detail = cv2.morphologyEx(brightness, cv2.MORPH_TOPHAT, np.ones((11, 11), np.uint8))
+    joined = cv2.dilate((detail >= 35).astype(np.uint8), np.ones((2, 3), np.uint8))
     _, _, components, _ = cv2.connectedComponentsWithStats(joined)
     candidates = []
+    image_height, image_width = img.shape[:2]
     for x, y, width, height, area in components[1:]:
-        if not (8 <= height <= 48 and 0.55 * height <= width <= 1.2 * height):
+        if not (6 <= height <= 48 and 1.65 * height <= width <= 7 * height):
             continue
-        if not 0.35 <= area / (width * height) <= 0.90:
+        if area < 0.30 * width * height:
             continue
-        left = x + width
-        top = y + height // 7
-        bottom = min(img.shape[0], y + height + 1)
-        right = min(img.shape[1], left + 3 * height)
-        bright = np.count_nonzero(green[top:bottom, left:right] > 140, axis=0)
-        columns = np.flatnonzero(bright >= 2)
-        if len(columns) < 0.7 * height or columns[0] > height // 2:
-            continue
-        gaps = np.flatnonzero(np.diff(columns) > max(3, height // 3))
-        last = columns[gaps[0]] if len(gaps) else columns[-1]
-        if last - columns[0] >= 0.8 * height:
-            crop = img[top:bottom, left:min(right, left + last + 2)]
-            candidates.append((area, crop))
+        pad = max(1, height // 8)
+        crop = img[max(0, y - pad):min(image_height, y + height + pad),
+                   max(0, x - pad):min(image_width, x + width + pad)]
+        candidates.append((area, crop))
     return [crop for _, crop in sorted(candidates, key=lambda candidate: -candidate[0])[:3]]
 
 
 def read_radar_area(img, lookup, active_modes):
-    for crop in radar_marker_crops(img):
-        for channel in (crop[:, :, 1], crop[:, :, 0], crop[:, :, 2]):
-            enlarged = cv2.resize(channel, None, fx=8, fy=8, interpolation=cv2.INTER_CUBIC)
-            contrast = cv2.normalize(enlarged, None, 0, 255, cv2.NORM_MINMAX)
-            prepared = cv2.copyMakeBorder(255 - contrast, 16, 16, 16, 16, cv2.BORDER_CONSTANT, value=255)
+    for crop in radar_number_crops(img):
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        planes = (gray, *cv2.split(crop))
+        for plane in planes:
+            enlarged = cv2.resize(plane, None, fx=8, fy=8, interpolation=cv2.INTER_CUBIC)
+            binary = cv2.adaptiveThreshold(enlarged, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+                                           cv2.THRESH_BINARY_INV, 31, -4)
+            prepared = cv2.copyMakeBorder(binary, 16, 16, 16, 16, cv2.BORDER_CONSTANT, value=255)
             text = pytesseract.image_to_string(
                 prepared, config="--psm 7 -c tessedit_char_whitelist=0123456789,.").strip()
             if not re.fullmatch(r"[0-9]{3,6}|[0-9]{1,3}[,.][0-9]{3}", text):
