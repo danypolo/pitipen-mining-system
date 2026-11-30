@@ -853,41 +853,103 @@ def _run_tesseract(proc, config):
 #  - Los errores de Tesseract se registran en ocr_debug.log en lugar de
 #    silenciarse con "except: pass".
 # ---------------------------------------------------------------------------
+def radar_baseline_angle(detail, x, y, width, height, digit_angle):
+    # The underline is near the bottom of the small symbol to the left of the digits.
+    left = max(0, x - max(10, width))
+    top = max(0, y - height)
+    bottom = min(detail.shape[0], y + 2 * height)
+    if x - left < 6:
+        return None
+    search = detail[top:bottom, left:x]
+    edges = cv2.Canny(search, 30, 75)
+    min_length = max(5, round(width * 0.16))
+    lines = cv2.HoughLinesP(edges, 1, np.pi / 180, threshold=min_length,
+                            minLineLength=min_length, maxLineGap=2)
+    if lines is None:
+        return None
+
+    candidates = []
+    for x1, y1, x2, y2 in lines[:, 0].tolist():
+        if x1 > x2:
+            x1, y1, x2, y2 = x2, y2, x1, y1
+        dx, dy = x2 - x1, y2 - y1
+        if not min_length <= dx <= max(8, width * 0.65):
+            continue
+        angle = float(np.degrees(np.arctan2(dy, dx)))
+        if abs(angle) > 40 or abs(angle - digit_angle) > 20:
+            continue
+        gap = x - (left + x2)
+        projected_y = top + y2 + dy * gap / dx
+        baseline_distance = abs(projected_y - (y + height))
+        if gap > max(6, width * 0.55) or baseline_distance > height * 0.65:
+            continue
+        score = dx - 0.5 * gap - baseline_distance
+        candidates.append((score, angle))
+    return max(candidates)[1] if candidates else None
+
+
 def radar_number_crops(img):
     # The brightest channel retains saturated HUD text of any hue.
     brightness = np.max(img, axis=2)
     detail = cv2.morphologyEx(brightness, cv2.MORPH_TOPHAT, np.ones((11, 11), np.uint8))
     joined = cv2.dilate((detail >= 35).astype(np.uint8), np.ones((2, 3), np.uint8))
-    _, _, components, _ = cv2.connectedComponentsWithStats(joined)
+    _, labels, components, _ = cv2.connectedComponentsWithStats(joined)
     candidates = []
     image_height, image_width = img.shape[:2]
-    for x, y, width, height, area in components[1:]:
-        if not (6 <= height <= 48 and 1.65 * height <= width <= 7 * height):
+    for index, (x, y, width, height, area) in enumerate(components[1:], 1):
+        if not (6 <= height <= 52 and 1.15 * height <= width <= 7 * height):
             continue
-        if area < 0.30 * width * height:
+        if area < 0.24 * width * height:
             continue
+        points = cv2.findNonZero((labels[y:y + height, x:x + width] == index).astype(np.uint8))
+        vx, vy = cv2.fitLine(points, cv2.DIST_L2, 0, 0.01, 0.01).ravel()[:2]
+        digit_angle = float((np.degrees(np.arctan2(vy, vx)) + 90) % 180 - 90)
+        if abs(digit_angle) > 40:
+            continue
+
         pad = max(1, height // 8)
         crop = img[max(0, y - pad):min(image_height, y + height + pad),
                    max(0, x - pad):min(image_width, x + width + pad)]
-        candidates.append((area, crop))
-    return [crop for _, crop in sorted(candidates, key=lambda candidate: -candidate[0])[:3]]
+        baseline = radar_baseline_angle(detail, x, y, width, height, digit_angle)
+        angles = []
+        if baseline is not None and abs(baseline) >= 3:
+            angles.append(baseline)
+        if abs(digit_angle) >= 3 and all(abs(digit_angle - angle) >= 3 for angle in angles):
+            angles.append(digit_angle)
+        candidates.append((area, crop, angles))
+    return [(crop, angles) for _, crop, angles in sorted(candidates, key=lambda item: -item[0])[:3]]
+
+
+def read_radar_crop(crop, lookup, active_modes, angle=0):
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    for plane in (gray, *cv2.split(crop)):
+        enlarged = cv2.resize(plane, None, fx=8, fy=8, interpolation=cv2.INTER_CUBIC)
+        if angle:
+            pad = max(enlarged.shape) // 3
+            enlarged = cv2.copyMakeBorder(enlarged, pad, pad, pad, pad, cv2.BORDER_REPLICATE)
+            height, width = enlarged.shape
+            transform = cv2.getRotationMatrix2D((width / 2, height / 2), angle, 1.0)
+            enlarged = cv2.warpAffine(enlarged, transform, (width, height),
+                                      flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+            enlarged = enlarged[pad // 2:height - pad // 2, pad // 2:width - pad // 2]
+        binary = cv2.adaptiveThreshold(enlarged, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+                                       cv2.THRESH_BINARY_INV, 31, -4)
+        prepared = cv2.copyMakeBorder(binary, 16, 16, 16, 16, cv2.BORDER_CONSTANT, value=255)
+        text = pytesseract.image_to_string(
+            prepared, config="--psm 7 -c tessedit_char_whitelist=0123456789,.").strip()
+        if not re.fullmatch(r"[0-9]{3,6}|[0-9]{1,3}[,.][0-9]{3}", text):
+            continue
+        value = text.replace(",", "").replace(".", "")
+        if value in lookup and allowed_by_modes(int(value), lookup, active_modes):
+            return value
+    return None
 
 
 def read_radar_area(img, lookup, active_modes):
-    for crop in radar_number_crops(img):
-        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
-        planes = (gray, *cv2.split(crop))
-        for plane in planes:
-            enlarged = cv2.resize(plane, None, fx=8, fy=8, interpolation=cv2.INTER_CUBIC)
-            binary = cv2.adaptiveThreshold(enlarged, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
-                                           cv2.THRESH_BINARY_INV, 31, -4)
-            prepared = cv2.copyMakeBorder(binary, 16, 16, 16, 16, cv2.BORDER_CONSTANT, value=255)
-            text = pytesseract.image_to_string(
-                prepared, config="--psm 7 -c tessedit_char_whitelist=0123456789,.").strip()
-            if not re.fullmatch(r"[0-9]{3,6}|[0-9]{1,3}[,.][0-9]{3}", text):
-                continue
-            value = text.replace(",", "").replace(".", "")
-            if value in lookup and allowed_by_modes(int(value), lookup, active_modes):
+    for crop, angles in radar_number_crops(img):
+        for angle in (0, *angles):
+            value = read_radar_crop(crop, lookup, active_modes, angle)
+            if value is not None:
                 return value
     return None
 
