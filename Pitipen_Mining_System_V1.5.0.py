@@ -1708,13 +1708,13 @@ class App:
             pass
 
     def _minimize_overlay(self):
+        self.overlay_minimized = True
         self.root.overrideredirect(False)
         try:
             self.root.iconify()
         except tk.TclError:
+            self.overlay_minimized = False
             self.root.overrideredirect(True)
-            return
-        self.overlay_minimized = True
 
     def _restore_overlay_frame(self, event):
         if event.widget is self.root and self.overlay_minimized and self.root.state() == "normal":
@@ -1874,14 +1874,21 @@ class App:
         names = sorted(options.values(), key=str.casefold)
         self.location_mineral = ttk.Combobox(controls, values=names, state="readonly",
                                              style="Pitipen.TCombobox", font=f_alt(10))
-        self.location_mineral.current(0)
+        self.location_mineral.bind("<<ComboboxSelected>>", self._enable_location_lookup)
         self.location_mineral.pack(side="left", fill="x", expand=True)
         self.location_button = tk.Button(controls, text="Consultar" if LANG == "es" else "Look up",
                                          command=self._load_locations, bg=PANEL, fg=ACCENT,
                                          activebackground=PANEL_2, activeforeground=ACCENT,
                                          disabledforeground=MUTED, font=f_ui(9, "bold"),
                                          relief="solid", bd=1, padx=6, pady=2)
-        self.location_button.pack(side="right", padx=(6, 0))
+        self.location_button.configure(state="disabled")
+        self.location_button.pack(side="left", padx=(6, 0))
+        self.clear_locations_button = tk.Button(
+            controls, text="Limpiar filtros" if LANG == "es" else "Clear filters",
+            command=self._clear_location_filters, bg=PANEL, fg=ACCENT,
+            activebackground=PANEL_2, activeforeground=ACCENT, disabledforeground=MUTED,
+            font=f_ui(9, "bold"), relief="solid", bd=1, padx=6, pady=2)
+        self.clear_locations_button.pack(side="left", padx=(6, 0))
         self.location_status = tk.Label(tab, bg=BG, fg=MUTED, anchor="w", wraplength=365,
                                         justify="left", font=f_alt(9))
         self.location_status.pack(fill="x", padx=6)
@@ -1903,10 +1910,20 @@ class App:
         scrollbar.pack(side="right", fill="y")
         self.location_rows.pack(side="left", fill="both", expand=True)
 
+    def _enable_location_lookup(self, event):
+        self.location_button.configure(state="normal")
+
+    def _clear_location_filters(self):
+        self.location_mineral.set("")
+        self.location_rows.delete(*self.location_rows.get_children())
+        self.location_status.configure(text="")
+        self.location_button.configure(state="disabled")
+
     def _load_locations(self):
         mineral = mineral_name_key(self.location_mineral.get())
         self.location_button.configure(state="disabled")
         self.location_mineral.state(["disabled"])
+        self.clear_locations_button.configure(state="disabled")
         self.location_rows.delete(*self.location_rows.get_children())
         self.location_status.configure(text="Consultando UEX…" if LANG == "es" else "Loading UEX data…")
         threading.Thread(target=self._fetch_locations, args=(mineral, load_uex_token()), daemon=True).start()
@@ -1945,6 +1962,7 @@ class App:
             return
         self.location_button.configure(state="normal")
         self.location_mineral.state(["!disabled"])
+        self.clear_locations_button.configure(state="normal")
         if error:
             status = f"Consulta fallida ({error})." if LANG == "es" else f"Lookup failed ({error})."
         elif locations:
