@@ -1292,6 +1292,36 @@ def mineral_locations(commodities, mineral, get_catalog):
     return sorted(set(locations))
 
 
+def wiki_mineral_locations(name, get_commodity):
+    slug = re.sub(r"[^a-z0-9]+", "-", name.casefold()).strip("-")
+    slug = {"quantanium": "quantainium", "aluminium": "aluminum"}.get(slug, slug)
+    base = get_commodity(slug) or {}
+    commodities = [base]
+    raw_ids = [entry["uuid"] for entry in base.get("raw_versions") or [] if entry.get("uuid")]
+    if not base.get("locations") and not raw_ids:
+        raw_ids = [f"{slug}-raw", f"{slug}-ore"]
+    commodities.extend(get_commodity(identifier) or {} for identifier in raw_ids)
+
+    locations = set()
+    for commodity in commodities:
+        for row in commodity.get("locations") or []:
+            name = row.get("display_name") or row.get("name")
+            if not name:
+                continue
+            parts = (row.get("system"), row.get("parent_name"), name)
+            location = " / ".join(dict.fromkeys(part for part in parts if part))
+            groups = {resource["group_name"] for resource in row.get("resources") or []
+                      if resource.get("group_name")}
+            method = next(iter(groups)) if len(groups) == 1 else ""
+            chance = row.get("relative_probability_percent")
+            if not method or type(chance) not in (int, float) or not 0 <= chance <= 100:
+                chance = None
+            locations.add((method, location, chance))
+    return sorted(locations, key=lambda row: (
+        row[2] is None, -(row[2] or 0), row[1].casefold(), row[0]
+    ))
+
+
 class Menu:
     def __init__(self):
         global LANG
@@ -1866,6 +1896,7 @@ class App:
     def _build_locations_tab(self):
         tab = self.locations_tab
         self.location_catalogs = {}
+        self.wiki_location_cache = {}
         self.location_result = Queue()
         options = {mineral_name_key(name): name for name in SURFACE_MINING_MATERIALS}
         options.update({key: name for key, (name, _) in favorite_signatures(self.mapping).items()})
@@ -1897,9 +1928,9 @@ class App:
         self.location_rows = ttk.Treeview(table, columns=("type", "location", "chance"),
                                           show="headings", style="Pitipen.Treeview")
         columns = [
-            ("type", "Tipo" if LANG == "es" else "Type", 72),
+            ("type", "Método / tipo" if LANG == "es" else "Method / type", 108),
             ("location", "Ubicación" if LANG == "es" else "Location", 220),
-            ("chance", "Aparición" if LANG == "es" else "Spawn chance", 88),
+            ("chance", "Aparición %" if LANG == "es" else "Spawn %", 88),
         ]
         for key, label, width in columns:
             self.location_rows.heading(key, text=label)
@@ -1920,16 +1951,43 @@ class App:
         self.location_button.configure(state="disabled")
 
     def _load_locations(self):
-        mineral = mineral_name_key(self.location_mineral.get())
+        mineral = self.location_mineral.get()
         self.location_button.configure(state="disabled")
         self.location_mineral.state(["disabled"])
         self.clear_locations_button.configure(state="disabled")
         self.location_rows.delete(*self.location_rows.get_children())
-        self.location_status.configure(text="Consultando UEX…" if LANG == "es" else "Loading UEX data…")
+        self.location_status.configure(text="Consultando ubicaciones…" if LANG == "es" else "Loading locations…")
         threading.Thread(target=self._fetch_locations, args=(mineral, load_uex_token()), daemon=True).start()
         self.root.after(100, self._poll_locations)
 
+    def _fetch_wiki_locations(self, name):
+        cached = self.wiki_location_cache.get(name)
+        if cached is not None and time.monotonic() - cached[0] < 3600:
+            return cached[1]
+
+        with requests.Session() as session:
+            def get_commodity(identifier):
+                response = session.get(f"https://api.star-citizen.wiki/api/commodities/{identifier}",
+                                       headers={"Accept": "application/json"}, timeout=UEX_HTTP_TIMEOUT)
+                if response.status_code == 404:
+                    return None
+                response.raise_for_status()
+                return response.json()["data"]
+
+            rows = wiki_mineral_locations(name, get_commodity)
+        self.wiki_location_cache[name] = (time.monotonic(), rows)
+        return rows
+
     def _fetch_locations(self, mineral, token):
+        errors = (requests.RequestException, ValueError, TypeError, KeyError, AttributeError)
+        try:
+            wiki_rows = self._fetch_wiki_locations(mineral)
+        except errors:
+            wiki_rows = []
+        if wiki_rows:
+            self.location_result.put((wiki_rows, "wiki", None))
+            return
+
         try:
             with requests.Session() as session:
                 def get_catalog(endpoint):
@@ -1948,33 +2006,48 @@ class App:
                         self.location_catalogs[endpoint] = (time.monotonic(), rows)
                     return rows
 
-                locations = mineral_locations(get_catalog("commodities"), mineral, get_catalog)
-            self.location_result.put((locations, None))
-        except (requests.RequestException, ValueError, TypeError, KeyError, UEXMarketError) as error:
+                locations = mineral_locations(get_catalog("commodities"), mineral_name_key(mineral), get_catalog)
+            self.location_result.put(([(kind, place, None) for kind, place in locations], "uex", None))
+        except errors + (UEXMarketError,) as error:
             response = getattr(error, "response", None)
-            self.location_result.put(([], f"HTTP {response.status_code}" if response is not None else "UEX"))
+            self.location_result.put(([], "uex", f"HTTP {response.status_code}" if response is not None else "UEX"))
 
     def _poll_locations(self):
         try:
-            locations, error = self.location_result.get_nowait()
+            locations, source, error = self.location_result.get_nowait()
         except Empty:
             self.root.after(100, self._poll_locations)
             return
         self.location_button.configure(state="normal")
         self.location_mineral.state(["!disabled"])
         self.clear_locations_button.configure(state="normal")
+        spanish = LANG == "es"
         if error:
-            status = f"Consulta fallida ({error})." if LANG == "es" else f"Lookup failed ({error})."
+            status = f"Consulta fallida ({error})." if spanish else f"Lookup failed ({error})."
+        elif source == "wiki":
+            status = ("Star Citizen Wiki · % entre los depósitos de cada método."
+                      if spanish else "Star Citizen Wiki · % among deposits for each method.")
         elif locations:
-            status = "UEX no indica la probabilidad de aparición." if LANG == "es" else "UEX does not provide spawn chances."
+            status = ("UEX · Ubicaciones sin datos de aparición."
+                      if spanish else "UEX · Locations without spawn data.")
         else:
-            status = "UEX no lista ubicaciones para este mineral." if LANG == "es" else "UEX lists no locations for this mineral."
+            status = ("No se encontraron ubicaciones." if spanish else "No locations found.")
         self.location_status.configure(text=status)
         location_types = dict(zip(UEX_LOCATION_FIELDS,
-                                  ("Sistema", "Planeta", "Luna", "Punto de interés", "Órbita") if LANG == "es"
+                                  ("Sistema", "Planeta", "Luna", "Punto de interés", "Órbita") if spanish
                                   else ("System", "Planet", "Moon", "Point of interest", "Orbit")))
-        for endpoint, location in locations:
-            self.location_rows.insert("", "end", values=(location_types[endpoint], location, "—"))
+        location_types.update({
+            "SpaceShip_Mineables": "Nave" if spanish else "Ship",
+            "GroundVehicle_Mineables": "ROC",
+            "FPS_Mineables": "A pie" if spanish else "Hand",
+            "Harvestables": "Recolección" if spanish else "Harvesting",
+        })
+        for kind, location, chance in locations:
+            percentage = "—"
+            if chance is not None:
+                number = f"{chance:.3f}".rstrip("0").rstrip(".")
+                percentage = (number.replace(".", ",") if spanish else number) + " %"
+            self.location_rows.insert("", "end", values=(location_types.get(kind, kind or "—"), location, percentage))
 
     def _build_favorites(self, parent):
         preferences = load_prefs()
