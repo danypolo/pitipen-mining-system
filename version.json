@@ -1,12 +1,14 @@
 {
-  "version": "1.4.5",
+  "version": "1.5.0",
   "changes": [
-    "Sistema de OCR mejorado y más estable",
-    "Añadida sensibilidad configurable del OCR",
-    "Hotkeys globales para calibración",
-    "Eliminado aviso previo al calibrar",
-    "Mejor comportamiento tras Alt+Tab",
-    "Corrección de errores menores"
+    "OCR con zona de lectura ajustable, detección por contraste para distintos colores de HUD y corrección de firmas inclinadas",
+    "Escáner redimensionable y minimizable, con soporte para moverlo entre monitores",
+    "Avisos de detección de 4 segundos con posición elegible y fondo verde intermitente para posibles favoritos",
+    "Selección múltiple de favoritos y banner movible con hasta 13 firmas por mineral",
+    "Ubicaciones con porcentajes de aparición y filtros por Stanton, Pyro y Nyx",
+    "Comparación de minerales con las cuatro mejores ubicaciones individuales y compartidas",
+    "Hasta tres refinerías recomendadas por mineral según la bonificación de rendimiento de UEX",
+    "Correcciones en el guardado del historial, los temporizadores de Tkinter y la detección de líneas con OpenCV"
   ],
   "url": "https://github.com/danypolo/pitipen-mining-system/releases/latest"
 }
