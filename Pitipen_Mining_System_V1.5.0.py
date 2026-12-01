@@ -1307,16 +1307,57 @@ def _safe_widget_call(widget, fn):
     except Exception: pass
 
 
+def display_monitors(root):
+    try:
+        with mss.mss() as capture:
+            monitors = capture.monitors[1:]
+        if monitors:
+            return [(m["left"], m["top"], m["width"], m["height"]) for m in monitors]
+    except (OSError, mss.exception.ScreenShotError):
+        pass
+    return [(0, 0, root.winfo_screenwidth(), root.winfo_screenheight())]
+
+
+def nearest_monitor(monitors, x, y):
+    def distance(monitor):
+        left, top, width, height = monitor
+        dx = max(left - x, 0, x - (left + width - 1))
+        dy = max(top - y, 0, y - (top + height - 1))
+        return dx * dx + dy * dy
+
+    return min(monitors, key=distance)
+
+
 def fit_geometry(root, geometry):
     match = re.fullmatch(r"(\d+)x(\d+)\+(-?\d+)\+(-?\d+)", geometry)
     width, height, x, y = map(int, match.groups()) if match else (720, 680, 30, 30)
-    max_width = root.winfo_screenwidth()
-    max_height = max(1, root.winfo_screenheight() - 80)
+    left, top, max_width, max_height = nearest_monitor(
+        display_monitors(root), x + width // 2, y + height // 2)
+    max_height = max(1, max_height - 40)
     width = min(max(420, width), max_width)
     height = min(max(320, height), max_height)
-    x = min(max(0, x), max_width - width)
-    y = min(max(0, y), max_height - height)
+    x = min(max(left, x), left + max_width - width)
+    y = min(max(top, y), top + max_height - height)
     return f"{width}x{height}+{x}+{y}"
+
+
+def detection_popup_position(monitors, region, width, height):
+    x, y = region["left"], region["top"]
+    right, bottom = x + region["width"], y + region["height"]
+    left, top, screen_width, screen_height = nearest_monitor(
+        monitors, (x + right) // 2, (y + bottom) // 2)
+    x_right = max(left, left + screen_width - width - 18)
+    y_bottom = max(top, top + screen_height - height - 55)
+    x_left = min(left + 18, x_right)
+    y_top = min(top + 18, y_bottom)
+
+    def overlap(position):
+        px, py = position
+        return (max(0, min(px + width, right) - max(px, x)) *
+                max(0, min(py + height, bottom) - max(py, y)))
+
+    corners = ((x_right, y_top), (x_left, y_top), (x_right, y_bottom), (x_left, y_bottom))
+    return min(corners, key=overlap)
 
 
 def scrollable_frame(parent):
@@ -1926,7 +1967,7 @@ class App:
             pass
 
     def _ensure_overlay_height(self):
-        if self.running and self.root is not None:
+        if self.running and self.root is not None and not self.dragging_overlay:
             geometry = self.root.geometry()
             fitted = fit_geometry(self.root, geometry)
             if fitted != geometry:
@@ -2000,12 +2041,16 @@ class App:
         self.root = tk.Tk(); self.root.title(T("app_title")); self.root.configure(bg=BG); self.root.attributes("-topmost", True); self.root.geometry(fit_geometry(self.root, load_overlay_geometry())); self.root.overrideredirect(True); _load_icon(self.root)
         self.overlay_minimized = False
         self.root.bind("<Map>", self._restore_overlay_frame)
+        self.dragging_overlay = False
         self._drag_x = 0; self._drag_y = 0
         self._resize_start_x = 0; self._resize_start_y = 0; self._resize_start_w = 0; self._resize_start_h = 0
 
         top = tk.Frame(self.root, bg=PANEL_2, height=34, highlightthickness=1, highlightbackground=BORDER); top.pack(fill="x")
-        top.bind("<ButtonPress-1>", self._start_drag); top.bind("<B1-Motion>", self._do_drag)
         self.lbl_overlay_title = tk.Label(top, text=f"{T('app_title').upper()} · {APP_VERSION_LABEL}", bg=PANEL_2, fg=ACCENT, font=f_ui(10, "bold")); self.lbl_overlay_title.pack(side="left", padx=8)
+        for handle in (top, self.lbl_overlay_title):
+            handle.bind("<ButtonPress-1>", self._start_drag)
+            handle.bind("<B1-Motion>", self._do_drag)
+            handle.bind("<ButtonRelease-1>", self._end_drag)
         tk.Button(top, text="↻", bg=PANEL_2, fg=TEXT, relief="flat", command=self.reset_detection, font=f_ui(10, "bold")).pack(side="right", padx=2)
         tk.Button(top, text="×", bg=PANEL_2, fg=RED, relief="flat", command=self.close, font=f_ui(11, "bold")).pack(side="right", padx=2)
         tk.Button(top, text="−", bg=PANEL_2, fg=TEXT, relief="flat",
@@ -2527,7 +2572,7 @@ class App:
         self.alert_banner.pack(fill="x", padx=8)
         self.alert_timer = None
         self.favorite_popup = None
-        self.last_favorite_alert = None
+        self.alert_pulse_timer = None
         self._render_favorite_banner()
 
     def _selected_favorites(self):
@@ -2538,14 +2583,12 @@ class App:
         preferences["__favorite_minerals__"] = self._selected_favorites()
         preferences["__favorite_banner__"] = self.banner_enabled.get()
         save_prefs(preferences)
-        self.last_favorite_alert = None
         self._render_favorite_banner()
+        self._render_results()
 
     def _clear_favorite_filters(self):
         for variable in self.favorite_vars.values():
             variable.set(False)
-        if self.alert_timer is not None:
-            self.root.after_cancel(self.alert_timer)
         self._clear_favorite_alert()
         self._save_favorites()
 
@@ -2599,48 +2642,78 @@ class App:
         if self.favorite_banner_window.state() == "withdrawn":
             self.favorite_banner_window.deiconify()
 
-    def _notify_favorites(self, value, matches):
+    def _show_detection_popup(self, value, matches):
+        favorites = set(self._selected_favorites())
         signatures = {match["signature"] for match in matches}
-        hits = [self.favorite_catalog[key][0] for key in self._selected_favorites()
+        hits = [self.favorite_catalog[key][0] for key in sorted(favorites)
                 if self.favorite_catalog[key][1] & signatures]
-        if not hits:
-            self.last_favorite_alert = None
-            return
-        event = (value, tuple(hits))
-        if event == self.last_favorite_alert:
-            return
-        self.last_favorite_alert = event
-        if self.alert_timer is not None:
-            self.root.after_cancel(self.alert_timer)
-        title = "Posible favorito" if LANG == "es" else "Possible favorite"
-        self.alert_banner.configure(text=f"{title} · {', '.join(hits)} ({value})")
-        if self.favorite_popup is not None and self.favorite_popup.winfo_exists():
-            self.favorite_popup.destroy()
+        self._clear_favorite_alert()
+        if hits:
+            title = "Posibles favoritos" if LANG == "es" else "Possible favorites"
+            self.alert_banner.configure(text=f"{title} · {', '.join(hits)} ({value})")
+
         popup = tk.Toplevel(self.root)
         self.favorite_popup = popup
         popup.withdraw()
         popup.overrideredirect(True)
         popup.attributes("-topmost", True)
-        tk.Label(popup, text=self.alert_banner["text"], bg=PANEL, fg=GREEN,
-                 font=f_alt(11, "bold"), padx=12, pady=8, wraplength=365).pack()
+        if os.name == "nt":
+            popup.attributes("-disabled", True)
+        frame = tk.Frame(popup, bg=PANEL, highlightthickness=1,
+                         highlightbackground=GREEN if hits else ACCENT)
+        frame.pack(fill="both", expand=True)
+        signature = "Firma" if LANG == "es" else "Signature"
+        labels = [tk.Label(frame, text=f"{signature.upper()}  {value}", fg=ACCENT,
+                           font=f_mono(16, "bold"), anchor="w")]
+        for row in matches[:3]:
+            color = GREEN if mineral_name_key(row["nom"]) in favorites else TEXT
+            labels.append(tk.Label(frame, text=f"{row['mult']} × {row['nom']}", fg=color,
+                                   font=f_alt(10, "bold"), anchor="w", wraplength=320, justify="left"))
+        if hits:
+            labels.append(tk.Label(frame, text=f"{title} · {', '.join(hits)}", fg=GREEN,
+                                   font=f_alt(9), anchor="w", wraplength=320, justify="left"))
+        for label in labels:
+            label.configure(bg=PANEL)
+            label.pack(fill="x", padx=12, pady=3)
+
         popup.update_idletasks()
-        x = min(self.root.winfo_x(), popup.winfo_screenwidth() - popup.winfo_reqwidth())
-        y = min(self.root.winfo_y() + 36, popup.winfo_screenheight() - popup.winfo_reqheight() - 40)
-        popup.geometry(f"+{max(0, x)}+{max(0, y)}")
+        x, y = detection_popup_position(display_monitors(self.root), self.region,
+                                        popup.winfo_reqwidth(), popup.winfo_reqheight())
+        popup.geometry(f"+{x}+{y}")
         popup.deiconify()
-        self.alert_timer = self.root.after(3600, self._clear_favorite_alert)
+        self.alert_timer = self.root.after(4000, self._clear_favorite_alert)
+        if hits:
+            self._pulse_detection_popup(frame, labels, True)
+
+    def _pulse_detection_popup(self, frame, labels, bright):
+        background = "#174b38" if bright else PANEL
+        frame.configure(bg=background)
+        for label in labels:
+            label.configure(bg=background)
+        self.alert_pulse_timer = self.root.after(650, self._pulse_detection_popup, frame, labels, not bright)
 
     def _clear_favorite_alert(self):
-        self.alert_timer = None
-        if self.favorite_popup is not None and self.favorite_popup.winfo_exists():
+        for timer in (self.alert_timer, self.alert_pulse_timer):
+            if timer is not None:
+                self.root.after_cancel(timer)
+        self.alert_timer = self.alert_pulse_timer = None
+        if self.favorite_popup is not None:
             self.favorite_popup.destroy()
         self.favorite_popup = None
         self.alert_banner.configure(text="")
 
-    def _start_drag(self, event): self._drag_x = event.x; self._drag_y = event.y
+    def _start_drag(self, event):
+        self.dragging_overlay = True
+        self._drag_x = event.x_root - self.root.winfo_rootx()
+        self._drag_y = event.y_root - self.root.winfo_rooty()
+
     def _do_drag(self, event):
-        x = self.root.winfo_x() + event.x - self._drag_x; y = self.root.winfo_y() + event.y - self._drag_y
-        self.root.geometry(fit_geometry(self.root, f"{self.root.winfo_width()}x{self.root.winfo_height()}+{x}+{y}"))
+        self.root.geometry(f"+{event.x_root - self._drag_x}+{event.y_root - self._drag_y}")
+
+    def _end_drag(self, event):
+        self.dragging_overlay = False
+        self.root.update_idletasks()
+        self._ensure_overlay_height()
 
     def _start_resize(self, event):
         self._resize_start_x = event.x_root; self._resize_start_y = event.y_root
@@ -2739,7 +2812,7 @@ class App:
         threading.Thread(target=self._fetch_market_data, args=(material_name, current_id), daemon=True).start()
 
     def reset_detection(self):
-        self.last_favorite_alert = None
+        self._clear_favorite_alert()
         self.confirmed_value = None; self.history = []; self.last_seen_time = 0; self.recent_detections = []; self.current_market_material = None; self.market_request_id += 1
         self.val_label.config(text="—", fg=ACCENT); self.info_label.config(text=T("scanning"), fg=MUTED)
         self.market_status.config(text=T("market_disabled") if not self.market_enabled else T("no_material_selected"), fg=MUTED)
@@ -2770,23 +2843,29 @@ class App:
         now = time.time()
         if self.recent_detections and (now - self.recent_detections[-1]["ts"] > self.history_duration):
             self.recent_detections = []; self.confirmed_value = None
-            if now - self.last_seen_time > HOLD_LAST_DETECTION:
-                self.last_favorite_alert = None
             self.val_label.config(text="—", fg=ACCENT)
             self.info_label.config(text=T("no_new_detection_30s"), fg=MUTED)
             for w in self.result_frame.winfo_children(): w.destroy()
             self._ui_after(10, self._ensure_overlay_height)
         self._ui_after(1000, self._cleanup_old_detections)
 
+    def _render_mineral_names(self, parent, names, background, normal_color):
+        favorites = set(self._selected_favorites())
+        for index, name in enumerate(names):
+            text = name + (", " if index < len(names) - 1 else "")
+            color = GREEN if mineral_name_key(name) in favorites else normal_color
+            tk.Label(parent, text=text, bg=background, fg=color, font=f_alt(8),
+                     anchor="w", padx=0).pack(side="left")
+
     def _render_asteroid_contents(self, parent, asteroid_name, row_bg):
         info = ASTEROID_CONTENTS.get(asteroid_name)
         if not info: return
         line1 = tk.Frame(parent, bg=row_bg); line1.pack(fill="x", padx=8, pady=(0,2))
         tk.Label(line1, text=T("contains"), bg=row_bg, fg=MUTED, font=f_alt(8, "bold"), anchor="w", width=14).pack(side="left")
-        tk.Label(line1, text=", ".join(info["common"]), bg=row_bg, fg=TEXT, font=f_alt(8), anchor="w").pack(side="left", fill="x", expand=True)
+        self._render_mineral_names(line1, info["common"], row_bg, TEXT)
         line2 = tk.Frame(parent, bg=row_bg); line2.pack(fill="x", padx=8, pady=(0,4))
         tk.Label(line2, text=T("rare"), bg=row_bg, fg=MUTED, font=f_alt(8, "bold"), anchor="w", width=14).pack(side="left")
-        tk.Label(line2, text=", ".join(info["rare"]), bg=row_bg, fg=GOLD, font=f_alt(8), anchor="w").pack(side="left", fill="x", expand=True)
+        self._render_mineral_names(line2, info["rare"], row_bg, GOLD)
 
     def _render_possible_materials(self, parent, match, row_bg):
         mats = None
@@ -2795,7 +2874,7 @@ class App:
         if not mats: return
         line = tk.Frame(parent, bg=row_bg); line.pack(fill="x", padx=8, pady=(0,4))
         tk.Label(line, text=T("possible_materials"), bg=row_bg, fg=MUTED, font=f_alt(8, "bold"), anchor="w", width=18).pack(side="left")
-        tk.Label(line, text=", ".join(mats), bg=row_bg, fg=TEXT, font=f_alt(8), anchor="w").pack(side="left", fill="x", expand=True)
+        self._render_mineral_names(line, mats, row_bg, TEXT)
 
     def _reload_market_from_history(self, matches):
         if not self.market_enabled:
@@ -2824,6 +2903,7 @@ class App:
     def _render_results(self):
         for w in self.result_frame.winfo_children(): w.destroy()
         if not self.recent_detections: return
+        favorites = set(self._selected_favorites())
         show = list(reversed(self.recent_detections[-3:])); fades = [TEXT, "#bdd0dd", "#8ca2b4"]
         for idx, det in enumerate(show):
             row_bg = PANEL if idx == 0 else PANEL_2; fg = fades[min(idx, len(fades)-1)]
@@ -2834,7 +2914,7 @@ class App:
             header.bind("<Button-1>", lambda e, matches=det["matches"]: self._reload_market_from_history(matches))
             for m in det["matches"][:3]:
                 line = tk.Frame(card, bg=row_bg, cursor="hand2"); line.pack(fill="x", padx=8, pady=(0,3))
-                tk.Label(line, text=f"→ {m['mult']} × {m['nom']}  (sig. {m['signature']})", bg=row_bg, fg=fg, font=f_alt(9, "bold" if idx == 0 else "normal"), anchor="w", cursor="hand2").pack(side="left", fill="x", expand=True)
+                tk.Label(line, text=f"→ {m['mult']} × {m['nom']}  (sig. {m['signature']})", bg=row_bg, fg=GREEN if mineral_name_key(m["nom"]) in favorites else fg, font=f_alt(9, "bold" if idx == 0 else "normal"), anchor="w", cursor="hand2").pack(side="left", fill="x", expand=True)
                 line.bind("<Button-1>", lambda e, matches=det["matches"]: self._reload_market_from_history(matches))
                 s = stars(m["rarete"])
                 if s:
@@ -3078,7 +3158,8 @@ class App:
             err = str(e)
             self._ui_call(lambda err=err: _safe_widget_call(self.market_error, lambda: self.market_error.config(text=f"UEX: {err}")))
 
-    def _accept_detection(self, value_str, matches):
+    def _accept_detection(self, value_str, matches, live=False):
+        new_detection = value_str != self.confirmed_value
         self.confirmed_value = value_str; self.last_seen_time = time.time()
         accent_live = "#00ffc3" if int(value_str) % 2 == 0 else "#00bfa5"
         self.val_label.config(text=value_str, fg=accent_live)
@@ -3088,7 +3169,8 @@ class App:
         if self.recent_detections and self.recent_detections[-1]["value"] == value_str: self.recent_detections[-1] = item
         else: self.recent_detections.append(item)
         self.recent_detections = self.recent_detections[-3:]; self._render_results()
-        self._notify_favorites(value_str, matches)
+        if live and new_detection:
+            self._show_detection_popup(value_str, matches)
 
         if not self.market_enabled or not matches: return
         primary = matches[0]
@@ -3141,7 +3223,7 @@ class App:
                     self._ui_call(lambda c=candidate: _safe_widget_call(self.info_label, lambda: self.info_label.config(text=f"{T('invalid_fast_read')} {c}", fg=GOLD)))
                     time.sleep(INTERVAL); continue
                 if candidate != self.confirmed_value:
-                    self._ui_call(lambda c=candidate, m=matches, r=region: self._accept_detection(c, m) if r is self.region and not self.selecting_radar_area else None)
+                    self._ui_call(lambda c=candidate, m=matches, r=region: self._accept_detection(c, m, live=True) if r is self.region and not self.selecting_radar_area else None)
                 else:
                     self.last_seen_time = time.time()
                 time.sleep(INTERVAL)
