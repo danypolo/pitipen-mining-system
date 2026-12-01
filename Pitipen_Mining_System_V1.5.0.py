@@ -1268,7 +1268,7 @@ class UEXMarketClient:
 
 
 class RegionSelector:
-    def __init__(self, parent):
+    def __init__(self, parent, pick_point=False):
         self.result = None; self._start_x = self._start_y = 0; self._rect = None
         with mss.mss() as sct:
             monitor = sct.monitors[0]
@@ -1279,11 +1279,27 @@ class RegionSelector:
         self.win.geometry(f"{self._total_w}x{self._total_h}+{self._offset_x}+{self._offset_y}")
         self.canvas = tk.Canvas(self.win, width=self._total_w, height=self._total_h, bg="#000010", highlightthickness=0, cursor="crosshair")
         self.canvas.pack()
-        self.canvas.bind("<ButtonPress-1>", self._on_press)
-        self.canvas.bind("<B1-Motion>", self._on_drag)
-        self.canvas.bind("<ButtonRelease-1>", self._on_release)
+        if pick_point:
+            self.canvas.bind("<ButtonRelease-1>", self._on_point)
+            mouse_x, mouse_y = parent.winfo_pointerxy()
+            instruction = ("Haz clic para colocar el aviso · Esc para cancelar" if LANG == "es"
+                           else "Click to place the popup · Esc to cancel")
+            self.canvas.create_text(max(12, mouse_x - self._offset_x - 120),
+                                    max(12, mouse_y - self._offset_y - 32),
+                                    text=instruction, anchor="nw", fill=ACCENT, font=f_ui(12, "bold"))
+        else:
+            self.canvas.bind("<ButtonPress-1>", self._on_press)
+            self.canvas.bind("<B1-Motion>", self._on_drag)
+            self.canvas.bind("<ButtonRelease-1>", self._on_release)
         self.win.bind("<Escape>", lambda e: self.win.destroy())
+        if pick_point:
+            self.win.wait_visibility()
+            self.win.focus_force()
         parent.wait_window(self.win)
+
+    def _on_point(self, event):
+        self.result = [event.x + self._offset_x, event.y + self._offset_y]
+        self.win.destroy()
 
     def _on_press(self, e):
         self._start_x, self._start_y = e.x, e.y
@@ -1341,7 +1357,14 @@ def fit_geometry(root, geometry):
     return f"{width}x{height}+{x}+{y}"
 
 
-def detection_popup_position(monitors, region, width, height):
+def detection_popup_position(monitors, region, width, height, preferred=None):
+    if (isinstance(preferred, (list, tuple)) and len(preferred) == 2
+            and all(type(value) is int for value in preferred)):
+        x, y = preferred
+        left, top, screen_width, screen_height = nearest_monitor(monitors, x, y)
+        if left <= x < left + screen_width and top <= y < top + screen_height:
+            return (min(x, max(left, left + screen_width - width)),
+                    min(y, max(top, top + screen_height - height)))
     x, y = region["left"], region["top"]
     right, bottom = x + region["width"], y + region["height"]
     left, top, screen_width, screen_height = nearest_monitor(
@@ -2567,6 +2590,21 @@ class App:
                   command=self._clear_favorite_filters, bg=PANEL, fg=ACCENT,
                   activebackground=PANEL_2, activeforeground=ACCENT, font=f_ui(9, "bold"),
                   relief="solid", bd=1, padx=6, pady=2).pack(side="left")
+        self.popup_position = preferences.get("__popup_position__")
+        position_controls = tk.Frame(parent, bg=BG)
+        position_controls.pack(fill="x", padx=8, pady=(4, 0))
+        position_button = tk.Menubutton(
+            position_controls, text="Posición del aviso ▾" if LANG == "es" else "Popup position ▾",
+            bg=PANEL, fg=ACCENT, activebackground=PANEL_2, activeforeground=ACCENT,
+            font=f_ui(9, "bold"), relief="solid", bd=1, padx=6, pady=2)
+        position_menu = tk.Menu(position_button, tearoff=False, bg=PANEL, fg=TEXT,
+                                activebackground=PANEL_2, activeforeground=ACCENT, font=f_alt(10))
+        position_menu.add_command(label="Elegir en pantalla…" if LANG == "es" else "Choose on screen…",
+                                  command=self._select_popup_position)
+        position_menu.add_command(label="Automática" if LANG == "es" else "Automatic",
+                                  command=lambda: self._save_popup_position(None))
+        position_button.configure(menu=position_menu)
+        position_button.pack(side="left")
         self.favorite_banner_window = None
         self.alert_banner = tk.Label(parent, bg=PANEL, fg=GREEN, justify="left", anchor="w", wraplength=365)
         self.alert_banner.pack(fill="x", padx=8)
@@ -2642,6 +2680,36 @@ class App:
         if self.favorite_banner_window.state() == "withdrawn":
             self.favorite_banner_window.deiconify()
 
+    def _select_popup_position(self):
+        if self.selecting_radar_area:
+            return
+        self.selecting_radar_area = True
+        self._clear_favorite_alert()
+        self.root.withdraw()
+        try:
+            selector = RegionSelector(self.root, pick_point=True)
+            if selector.result is not None:
+                self._save_popup_position(selector.result)
+        except (OSError, tk.TclError, mss.exception.ScreenShotError) as error:
+            messagebox.showerror("Posición del aviso" if LANG == "es" else "Popup position", str(error))
+        finally:
+            self.selecting_radar_area = False
+            self._show_overlay()
+
+    def _save_popup_position(self, position):
+        preferences = load_prefs()
+        preferences["__popup_position__"] = position
+        save_prefs(preferences)
+        self.popup_position = position
+        if self.favorite_popup is not None:
+            self._position_detection_popup(self.favorite_popup)
+
+    def _position_detection_popup(self, popup):
+        x, y = detection_popup_position(display_monitors(self.root), self.region,
+                                        popup.winfo_reqwidth(), popup.winfo_reqheight(),
+                                        self.popup_position)
+        popup.geometry(f"+{x}+{y}")
+
     def _show_detection_popup(self, value, matches):
         favorites = set(self._selected_favorites())
         signatures = {match["signature"] for match in matches}
@@ -2677,9 +2745,7 @@ class App:
             label.pack(fill="x", padx=12, pady=3)
 
         popup.update_idletasks()
-        x, y = detection_popup_position(display_monitors(self.root), self.region,
-                                        popup.winfo_reqwidth(), popup.winfo_reqheight())
-        popup.geometry(f"+{x}+{y}")
+        self._position_detection_popup(popup)
         popup.deiconify()
         self.alert_timer = self.root.after(4000, self._clear_favorite_alert)
         if hits:
