@@ -1,5 +1,22 @@
 ## 🇪🇸 Español
 
+## v1.5.0
+
+Overlay de minería para Star Citizen. Lee firmas de radar y ayuda a elegir dónde minar, comparar minerales y refinar.
+
+- **OCR del HUD.** Zona ajustable, detección por contraste para distintos colores y corrección de inclinación cuando la lectura lo requiere.
+- **Escáner y avisos.** Ventana redimensionable y minimizable, arrastre entre monitores y avisos de cuatro segundos con posición configurable.
+- **Favoritos.** Selección múltiple, aviso con pulso verde para posibles coincidencias y banner movible con hasta 13 firmas por mineral.
+- **Ubicaciones y refinado.** Porcentajes de aparición de Star Citizen Wiki, filtros para Stanton, Pyro y Nyx, y hasta tres refinerías por bonificación de rendimiento según UEX.
+- **Comparar minerales.** Hasta cuatro ubicaciones por mineral y cuatro destinos compartidos, ordenados por cobertura y media de los datos disponibles.
+- **Correcciones.** Guardado del historial, cierre de ventanas y lectura de líneas con OpenCV.
+
+### Windows
+
+El instalador se distribuye en [Releases](../../releases). Consulta el [manual bilingüe 1.5.0](README.pdf) para calibrar la zona y configurar el overlay.
+
+Para ejecutar el código fuente, instala Python con Tkinter, Tesseract con `eng.traineddata` y las dependencias con `python -m pip install opencv-python mss numpy pytesseract requests keyboard`. Deja `Minerales.csv` junto a `Pitipen_Mining_System_V1.5.0.py` y ejecuta `python Pitipen_Mining_System_V1.5.0.py`.
+
 ## v1.4 — Mejoras de usabilidad, OCR y sistema
 
 **Fecha de lanzamiento:** Abril 2026  
@@ -61,6 +78,23 @@ Si te gusta este proyecto y quieres apoyarlo:
 ---
 
 ## 🇬🇧 English
+
+## v1.5.0
+
+A mining overlay for Star Citizen. Read radar signatures, compare mining locations and find refinery bonuses.
+
+- **HUD OCR.** Adjustable capture area, contrast-based detection across HUD colors and deskewing when needed.
+- **Scanner and alerts.** Resize, minimize or move the scanner between monitors. Four-second alerts can be placed anywhere on screen.
+- **Favorites.** Select multiple minerals, receive a green pulse for possible matches and open a movable banner with up to 13 signatures per mineral.
+- **Locations and refining.** Star Citizen Wiki spawn rates, Stanton, Pyro and Nyx filters, and up to three refinery stations ranked by UEX yield bonus.
+- **Mineral comparison.** Up to four locations per mineral and four shared destinations, ranked by coverage and mean of available percentages.
+- **Fixes.** History settings, window teardown and OpenCV line detection.
+
+### Windows
+
+The installer is distributed under [Releases](../../releases). See the [bilingual 1.5.0 manual](README.pdf) for calibration and overlay setup.
+
+To run from source, install Python with Tkinter, Tesseract with `eng.traineddata` and the Python dependencies with `python -m pip install opencv-python mss numpy pytesseract requests keyboard`. Keep `Minerales.csv` next to `Pitipen_Mining_System_V1.5.0.py` and run `python Pitipen_Mining_System_V1.5.0.py`.
 
 ## v1.4 — Usability, OCR and system improvements
 
