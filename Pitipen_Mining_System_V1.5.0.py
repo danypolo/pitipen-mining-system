@@ -30,6 +30,7 @@ import pytesseract
 import requests
 import tkinter as tk
 from tkinter import messagebox, ttk
+from PIL import Image, ImageTk
 
 try:
     import keyboard
@@ -652,11 +653,12 @@ class GlobalHotkeyManager:
                 pass
         self._handles.clear()
 
-    def add(self, hotkey, callback):
+    def add(self, hotkey, callback, *, exclusive=False):
         if keyboard is None:
             return False
         try:
-            handle = keyboard.add_hotkey(str(hotkey).lower(), callback, suppress=False, trigger_on_release=False)
+            handle = keyboard.add_hotkey(str(hotkey).lower(), callback, suppress=exclusive and os.name == "nt",
+                                         trigger_on_release=exclusive)
             self._handles.append(handle)
             return True
         except Exception as e:
@@ -1272,13 +1274,22 @@ class RegionSelector:
         self.result = None; self._start_x = self._start_y = 0; self._rect = None
         with mss.mss() as sct:
             monitor = sct.monitors[0]
+            screenshot = sct.grab(monitor) if not pick_point else None
             self._offset_x = monitor["left"]; self._offset_y = monitor["top"]; self._total_w = monitor["width"]; self._total_h = monitor["height"]
         self.win = tk.Toplevel(parent)
-        self.win.overrideredirect(True); self.win.attributes("-topmost", True); self.win.attributes("-alpha", 0.25)
+        self.win.overrideredirect(True); self.win.attributes("-topmost", True); self.win.attributes("-alpha", 0.25 if pick_point else 1.0)
         self.win.configure(bg="#000010")
         self.win.geometry(f"{self._total_w}x{self._total_h}+{self._offset_x}+{self._offset_y}")
         self.canvas = tk.Canvas(self.win, width=self._total_w, height=self._total_h, bg="#000010", highlightthickness=0, cursor="crosshair")
         self.canvas.pack()
+        if screenshot is not None:
+            image = Image.frombytes("RGB", screenshot.size, screenshot.rgb)
+            self.background = ImageTk.PhotoImage(image, master=self.win)
+            self.canvas.create_image(0, 0, image=self.background, anchor="nw")
+            instruction = ("Arrastra para marcar la zona · Esc para cancelar" if LANG == "es"
+                           else "Drag to select the area · Esc to cancel")
+            self.canvas.create_text(20, 20, text=instruction, anchor="nw",
+                                    fill=ACCENT, font=f_ui(12, "bold"))
         if pick_point:
             self.canvas.bind("<ButtonRelease-1>", self._on_point)
             mouse_x, mouse_y = parent.winfo_pointerxy()
@@ -1292,9 +1303,9 @@ class RegionSelector:
             self.canvas.bind("<B1-Motion>", self._on_drag)
             self.canvas.bind("<ButtonRelease-1>", self._on_release)
         self.win.bind("<Escape>", lambda e: self.win.destroy())
-        if pick_point:
-            self.win.wait_visibility()
-            self.win.focus_force()
+        self.win.wait_visibility()
+        self.win.grab_set()
+        self.win.focus_force()
         parent.wait_window(self.win)
 
     def _on_point(self, event):
@@ -1853,7 +1864,7 @@ class Menu:
             self.lbl_hotkey_status.config(text=T('hotkeys_unavailable'), fg=RED)
             return
         hotkey = load_calibration_hotkey()
-        ok = self.hotkeys.add(hotkey, lambda: self.root.after(0, self.calibrate))
+        ok = self.hotkeys.add(hotkey, lambda: self.root.after(0, self.calibrate), exclusive=True)
         self.lbl_hotkey_status.config(text=(f"{hotkey}" if ok else T('hotkeys_unavailable')), fg=GREEN if ok else RED)
 
     def show_help(self): messagebox.showinfo(T("help_title"), T("help_body"))
@@ -2032,7 +2043,9 @@ class App:
             return
         self.selecting_radar_area = True
         try:
+            self._clear_favorite_alert()
             self.root.withdraw()
+            self.root.update_idletasks()
             selector = RegionSelector(self.root)
             if selector.result:
                 CONFIG_FILE.write_text(json.dumps(selector.result, indent=2), encoding="utf-8")
@@ -2049,7 +2062,8 @@ class App:
         if keyboard is None:
             return
         self.hotkeys.add(DEFAULT_SHOW_OVERLAY_HOTKEY, lambda: self.root.after(0, self._show_overlay))
-        self.hotkeys.add(load_calibration_hotkey(), lambda: self.root.after(0, self._calibrate_from_overlay))
+        self.hotkeys.add(load_calibration_hotkey(),
+                         lambda: self.root.after(0, self._calibrate_from_overlay), exclusive=True)
 
     def __init__(self, region, mapping, active_modes):
         global LANG
@@ -2603,6 +2617,8 @@ class App:
                                   command=self._select_popup_position)
         position_menu.add_command(label="Automática" if LANG == "es" else "Automatic",
                                   command=lambda: self._save_popup_position(None))
+        position_menu.add_command(label="Probar aviso" if LANG == "es" else "Test popup",
+                                  command=lambda: self._show_detection_popup("11655", []))
         position_button.configure(menu=position_menu)
         position_button.pack(side="left")
         self.favorite_banner_window = None
@@ -2725,8 +2741,6 @@ class App:
         popup.withdraw()
         popup.overrideredirect(True)
         popup.attributes("-topmost", True)
-        if os.name == "nt":
-            popup.attributes("-disabled", True)
         frame = tk.Frame(popup, bg=PANEL, highlightthickness=1,
                          highlightbackground=GREEN if hits else ACCENT)
         frame.pack(fill="both", expand=True)
@@ -2747,6 +2761,7 @@ class App:
         popup.update_idletasks()
         self._position_detection_popup(popup)
         popup.deiconify()
+        popup.lift()
         self.alert_timer = self.root.after(4000, self._clear_favorite_alert)
         if hits:
             self._pulse_detection_popup(frame, labels, True)
