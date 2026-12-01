@@ -18,8 +18,10 @@ import re
 import sqlite3
 import threading
 import time
+import traceback
 import webbrowser
 from pathlib import Path
+from queue import Empty, Queue
 
 import cv2
 import mss
@@ -27,7 +29,7 @@ import numpy as np
 import pytesseract
 import requests
 import tkinter as tk
-from tkinter import messagebox
+from tkinter import messagebox, ttk
 
 try:
     import keyboard
@@ -38,6 +40,7 @@ INTERVAL = 0.02
 HISTORY_SIZE = 6
 VOTE_THRESHOLD = 1
 MAX_MULT = 50
+FAVORITE_SIGNATURE_LIMIT = 13
 DETECTION_TTL = 30
 HOLD_LAST_DETECTION = 2.0
 
@@ -70,7 +73,7 @@ FONT_MONO = "Consolas"
 
 DEFAULT_MODES = {"asteroid"}
 ROOT_NAME = "Pitipen Mining System"
-APP_VERSION = "1.4.5"
+APP_VERSION = "1.5.0"
 APP_VERSION_LABEL = f"V {APP_VERSION}"
 VERSION_JSON_URL = "https://raw.githubusercontent.com/danypolo/pitipen-mining-system/main/version.json"
 
@@ -851,7 +854,117 @@ def _run_tesseract(proc, config):
 #  - Los errores de Tesseract se registran en ocr_debug.log en lugar de
 #    silenciarse con "except: pass".
 # ---------------------------------------------------------------------------
+def radar_baseline_angle(detail, x, y, width, height, digit_angle):
+    # The underline is near the bottom of the small symbol to the left of the digits.
+    left = max(0, x - max(10, width))
+    top = max(0, y - height)
+    bottom = min(detail.shape[0], y + 2 * height)
+    if x - left < 6:
+        return None
+    search = detail[top:bottom, left:x]
+    edges = cv2.Canny(search, 30, 75)
+    min_length = max(5, round(width * 0.16))
+    lines = cv2.HoughLinesP(edges, 1, np.pi / 180, threshold=min_length,
+                            minLineLength=min_length, maxLineGap=2)
+    if lines is None:
+        return None
+
+    candidates = []
+    for x1, y1, x2, y2 in np.asarray(lines).reshape(-1, 4).tolist():
+        if x1 > x2:
+            x1, y1, x2, y2 = x2, y2, x1, y1
+        dx, dy = x2 - x1, y2 - y1
+        if not min_length <= dx <= max(8, width * 0.65):
+            continue
+        angle = float(np.degrees(np.arctan2(dy, dx)))
+        if abs(angle) > 40 or abs(angle - digit_angle) > 20:
+            continue
+        gap = x - (left + x2)
+        projected_y = top + y2 + dy * gap / dx
+        baseline_distance = abs(projected_y - (y + height))
+        if gap > max(6, width * 0.55) or baseline_distance > height * 0.65:
+            continue
+        score = dx - 0.5 * gap - baseline_distance
+        candidates.append((score, angle))
+    return max(candidates)[1] if candidates else None
+
+
+def radar_number_crops(img):
+    # The brightest channel retains saturated HUD text of any hue.
+    brightness = np.max(img, axis=2)
+    detail = cv2.morphologyEx(brightness, cv2.MORPH_TOPHAT, np.ones((11, 11), np.uint8))
+    joined = cv2.dilate((detail >= 35).astype(np.uint8), np.ones((2, 3), np.uint8))
+    connected = cv2.connectedComponentsWithStats(joined)
+    if connected is None or connected[1] is None or connected[2] is None:
+        return []
+    _, labels, components, _ = connected
+    candidates = []
+    image_height, image_width = img.shape[:2]
+    for index, (x, y, width, height, area) in enumerate(components[1:], 1):
+        if not (6 <= height <= 52 and 1.15 * height <= width <= 7 * height):
+            continue
+        if area < 0.24 * width * height:
+            continue
+        points = cv2.findNonZero((labels[y:y + height, x:x + width] == index).astype(np.uint8))
+        digit_angle = 0.0
+        if points is not None and len(points) >= 2:
+            line = cv2.fitLine(points, cv2.DIST_L2, 0, 0.01, 0.01)
+            if line is not None:
+                vx, vy = np.asarray(line).reshape(-1)[:2]
+                angle = float((np.degrees(np.arctan2(vy, vx)) + 90) % 180 - 90)
+                if abs(angle) <= 40:
+                    digit_angle = angle
+
+        pad = max(1, height // 8)
+        crop = img[max(0, y - pad):min(image_height, y + height + pad),
+                   max(0, x - pad):min(image_width, x + width + pad)]
+        baseline = radar_baseline_angle(detail, x, y, width, height, digit_angle)
+        angles = []
+        if baseline is not None and abs(baseline) >= 3:
+            angles.append(baseline)
+        if abs(digit_angle) >= 3 and all(abs(digit_angle - angle) >= 3 for angle in angles):
+            angles.append(digit_angle)
+        candidates.append((area, crop, angles))
+    return [(crop, angles) for _, crop, angles in sorted(candidates, key=lambda item: -item[0])[:3]]
+
+
+def read_radar_crop(crop, lookup, active_modes, angle=0):
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    for plane in (gray, *cv2.split(crop)):
+        enlarged = cv2.resize(plane, None, fx=8, fy=8, interpolation=cv2.INTER_CUBIC)
+        if angle:
+            pad = max(enlarged.shape) // 3
+            enlarged = cv2.copyMakeBorder(enlarged, pad, pad, pad, pad, cv2.BORDER_REPLICATE)
+            height, width = enlarged.shape
+            transform = cv2.getRotationMatrix2D((width / 2, height / 2), angle, 1.0)
+            enlarged = cv2.warpAffine(enlarged, transform, (width, height),
+                                      flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+            enlarged = enlarged[pad // 2:height - pad // 2, pad // 2:width - pad // 2]
+        binary = cv2.adaptiveThreshold(enlarged, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+                                       cv2.THRESH_BINARY_INV, 31, -4)
+        prepared = cv2.copyMakeBorder(binary, 16, 16, 16, 16, cv2.BORDER_CONSTANT, value=255)
+        text = pytesseract.image_to_string(
+            prepared, config="--psm 7 -c tessedit_char_whitelist=0123456789,.").strip()
+        if not re.fullmatch(r"[0-9]{3,6}|[0-9]{1,3}[,.][0-9]{3}", text):
+            continue
+        value = text.replace(",", "").replace(".", "")
+        if value in lookup and allowed_by_modes(int(value), lookup, active_modes):
+            return value
+    return None
+
+
+def read_radar_area(img, lookup, active_modes):
+    for crop, angles in radar_number_crops(img):
+        for angle in (0, *angles):
+            value = read_radar_crop(crop, lookup, active_modes, angle)
+            if value is not None:
+                return value
+    return None
+
+
 def read_number(img, lookup, active_modes):
+    if img.shape[0] >= 55 and img.shape[1] >= 100:
+        return read_radar_area(img, lookup, active_modes)
     img = crop_to_number(img)
     processed_versions = [
         preprocess_bright(img),
@@ -1194,6 +1307,226 @@ def _safe_widget_call(widget, fn):
     except Exception: pass
 
 
+def fit_geometry(root, geometry):
+    match = re.fullmatch(r"(\d+)x(\d+)\+(-?\d+)\+(-?\d+)", geometry)
+    width, height, x, y = map(int, match.groups()) if match else (720, 680, 30, 30)
+    max_width = root.winfo_screenwidth()
+    max_height = max(1, root.winfo_screenheight() - 80)
+    width = min(max(420, width), max_width)
+    height = min(max(320, height), max_height)
+    x = min(max(0, x), max_width - width)
+    y = min(max(0, y), max_height - height)
+    return f"{width}x{height}+{x}+{y}"
+
+
+def scrollable_frame(parent):
+    wrapper = tk.Frame(parent, bg=BG)
+    wrapper.pack(fill="both", expand=True)
+    canvas = tk.Canvas(wrapper, bg=BG, highlightthickness=0)
+    scrollbar = ttk.Scrollbar(wrapper, orient="vertical", command=canvas.yview)
+    scrollbar.pack(side="right", fill="y")
+    canvas.pack(side="left", fill="both", expand=True)
+    canvas.configure(yscrollcommand=scrollbar.set)
+    content = tk.Frame(canvas, bg=BG)
+    window = canvas.create_window(0, 0, window=content, anchor="nw")
+    content.bind("<Configure>", lambda event: canvas.configure(scrollregion=canvas.bbox("all")))
+    canvas.bind("<Configure>", lambda event: canvas.itemconfigure(window, width=event.width))
+    def scroll(event):
+        widget = event.widget
+        if isinstance(widget, tk.Text):
+            return
+        while widget is not None and widget not in (wrapper, parent):
+            widget = widget.master
+        if widget is wrapper:
+            if event.num in (4, 5):
+                steps = -1 if event.num == 4 else 1
+            else:
+                steps = -1 if event.delta > 0 else 1
+            canvas.yview_scroll(steps, "units")
+            return "break"
+
+    root = parent.winfo_toplevel()
+    root.bind("<MouseWheel>", scroll, add="+")
+    root.bind("<Button-4>", scroll, add="+")
+    root.bind("<Button-5>", scroll, add="+")
+    return content
+
+
+def mineral_name_key(name):
+    name = re.sub(r"\s*\((?:ore|raw)\)\s*$", "", name, flags=re.IGNORECASE)
+    key = re.sub(r"[^a-z0-9]", "", name.casefold())
+    return {"quantainium": "quantanium", "aluminum": "aluminium"}.get(key, key)
+
+
+def favorite_signatures(mapping):
+    minerals = {}
+    for signature, item in mapping.items():
+        contents = ASTEROID_CONTENTS.get(item["nom"], {})
+        names = contents.get("common", []) + contents.get("rare", [])
+        names += MANUAL_CONTENTS.get(str(signature), [])
+        if item["subrol"] == "material":
+            names.append(item["nom"])
+        for name in names:
+            minerals.setdefault(mineral_name_key(name), (name, set()))[1].add(signature)
+    return minerals
+
+
+UEX_LOCATION_FIELDS = {
+    "star_systems": "ids_star_systems",
+    "planets": "ids_planets",
+    "moons": "ids_moons",
+    "poi": "ids_poi",
+    "orbits": "ids_orbits",
+}
+
+
+LOCATION_SYSTEMS = ("Stanton", "Pyro", "Nyx")
+
+
+def location_system_key(name):
+    return re.sub(r"\s+system$", "", (name or "").strip().casefold())
+
+
+def filter_locations_by_system(locations, system):
+    if not system:
+        return locations
+    return [row for row in locations if location_system_key(row[3]) == system]
+
+
+def rank_mineral_locations(minerals, system):
+    individual = {}
+    combined = {}
+    for mineral, locations in minerals.items():
+        best_places = {}
+        for method, place, chance, star_system in filter_locations_by_system(locations, system):
+            if chance is None:
+                continue
+            place_key = (location_system_key(star_system), place.casefold())
+            if place_key not in best_places or chance > best_places[place_key][2]:
+                best_places[place_key] = (method, place, chance)
+            if method:
+                rates = combined.setdefault((place_key, method, place), {})
+                rates[mineral] = max(chance, rates.get(mineral, chance))
+        individual[mineral] = sorted(best_places.values(),
+                                     key=lambda row: (-row[2], row[1].casefold(), row[0]))[:4]
+
+    shared = []
+    ranked = sorted(combined.items(), key=lambda item: (
+        -len(item[1]), -sum(item[1].values()) / len(item[1]), item[0]
+    ))
+    seen = set()
+    for (place_key, method, place), rates in ranked:
+        if len(rates) < 2 or place_key in seen:
+            continue
+        seen.add(place_key)
+        shared.append((method, place, rates, sum(rates.values()) / len(rates)))
+        if len(shared) == 4:
+            break
+    return individual, shared
+
+
+def location_method_label(method):
+    labels = {
+        "SpaceShip_Mineables": ("Nave", "Ship"),
+        "GroundVehicle_Mineables": ("ROC", "ROC"),
+        "Vehicle_Mineables": ("ROC", "ROC"),
+        "FPS_Mineables": ("A pie", "Hand"),
+        "Harvestables": ("Recolección", "Harvesting"),
+    }
+    return labels.get(method, (method or "—",) * 2)[LANG != "es"]
+
+
+def location_percent(chance):
+    if chance is None:
+        return "—"
+    number = f"{chance:.3f}".rstrip("0").rstrip(".")
+    return (number.replace(".", ",") if LANG == "es" else number) + " %"
+
+
+def rank_refineries(reports, mineral, system):
+    mineral_key = mineral_name_key(mineral)
+    stations = {}
+    for row in reports:
+        if mineral_name_key(row.get("commodity_name") or "") != mineral_key:
+            continue
+        system_name = row.get("star_system_name") or ""
+        if system and location_system_key(system_name) != system:
+            continue
+        bonus = row.get("value")
+        station = (row.get("space_station_name") or row.get("outpost_name") or
+                   row.get("city_name") or row.get("terminal_name"))
+        if not station or type(bonus) not in (int, float):
+            continue
+        key = (system_name, station)
+        report = (row.get("date_modified") or 0, row.get("id") or 0, bonus)
+        if key not in stations or report[:2] > stations[key][:2]:
+            stations[key] = report
+    ranked = [(station, system_name, report[2]) for (system_name, station), report in stations.items()]
+    return sorted(ranked, key=lambda row: (-row[2], row[0].casefold(), row[1]))[:3]
+
+
+def mineral_locations(commodities, mineral, get_catalog):
+    ids_by_endpoint = {endpoint: set() for endpoint in UEX_LOCATION_FIELDS}
+    for commodity in commodities:
+        if not commodity.get("is_extractable") or mineral_name_key(commodity["name"]) != mineral:
+            continue
+        for endpoint, field in UEX_LOCATION_FIELDS.items():
+            values = str(commodity.get(field) or "").split(",")
+            ids_by_endpoint[endpoint].update(int(value) for value in map(str.strip, values) if value.isdecimal())
+
+    locations = []
+    for endpoint, ids in ids_by_endpoint.items():
+        if not ids:
+            continue
+        rows = {int(row["id"]): row for row in get_catalog(endpoint)}
+        for location_id in sorted(ids):
+            row = rows.get(location_id, {})
+            names = (row.get("star_system_name"), row.get("planet_name"),
+                     row.get("moon_name"), row.get("name"))
+            path = " / ".join(dict.fromkeys(name for name in names if name))
+            system = row.get("name") if endpoint == "star_systems" else row.get("star_system_name")
+            locations.append((endpoint, path or f"ID {location_id}", None, system or ""))
+    return sorted(set(locations))
+
+
+def wiki_mineral_locations(name, get_commodity):
+    slug = re.sub(r"[^a-z0-9]+", "-", name.casefold()).strip("-")
+    slug = {"quantanium": "quantainium", "aluminium": "aluminum"}.get(slug, slug)
+    base = get_commodity(slug) or {}
+    commodities = [base]
+    raw_ids = [entry["uuid"] for entry in base.get("raw_versions") or [] if entry.get("uuid")]
+    if not base.get("locations") and not raw_ids:
+        raw_ids = [f"{slug}-raw", f"{slug}-ore"]
+    commodities.extend(get_commodity(identifier) or {} for identifier in raw_ids)
+
+    locations = set()
+    for commodity in commodities:
+        for row in commodity.get("locations") or []:
+            name = row.get("display_name") or row.get("name")
+            if not name:
+                continue
+            parts = (row.get("system"), row.get("parent_name"), name)
+            location = " / ".join(dict.fromkeys(part for part in parts if part))
+            groups = {resource["group_name"] for resource in row.get("resources") or []
+                      if resource.get("group_name")}
+            method = next(iter(groups)) if len(groups) == 1 else ""
+            chance = row.get("relative_probability_percent")
+            if not method or type(chance) not in (int, float) or not 0 <= chance <= 100:
+                chance = None
+            locations.add((method, location, chance, row.get("system") or ""))
+    return sorted(locations, key=lambda row: (
+        row[2] is None, -(row[2] or 0), row[1].casefold(), row[0]
+    ))
+
+
+def destroy_application_window(root):
+    # Tcl keeps scheduled events after Tk destroys the widgets and their commands.
+    # Each Pitipen window owns its own interpreter, including its popups.
+    for timer in root.tk.splitlist(root.tk.call("after", "info")):
+        root.after_cancel(timer)
+    root.destroy()
+
+
 class Menu:
     def __init__(self):
         global LANG
@@ -1212,12 +1545,12 @@ class Menu:
         self.support_state = increment_support_launch()
         self.root.title(f"{T('app_title')} {APP_VERSION_LABEL}")
         self.root.configure(bg=BG)
-        self.root.resizable(False, False)
-        self.root.geometry("620x770")
+        self.root.geometry(fit_geometry(self.root, "620x770+30+30"))
+        body = scrollable_frame(self.root)
         self.root.attributes("-topmost", True)
         _load_icon(self.root)
 
-        header = tk.Frame(self.root, bg=BG); header.pack(fill="x", padx=16, pady=(16,8))
+        header = tk.Frame(body, bg=BG); header.pack(fill="x", padx=16, pady=(16,8))
         left = tk.Frame(header, bg=BG); left.pack(side="left", fill="x", expand=True)
         self.lbl_title = tk.Label(left, text=T("app_title"), bg=BG, fg=ACCENT, font=f_ui(18, "bold")); self.lbl_title.pack(anchor="w")
         self.lbl_subtitle = tk.Label(left, text=T("app_subtitle"), bg=BG, fg=MUTED, font=f_alt(10)); self.lbl_subtitle.pack(anchor="w", pady=(2,0))
@@ -1230,7 +1563,7 @@ class Menu:
         lang_menu["menu"].config(bg=PANEL, fg=TEXT)
         lang_menu.pack(anchor="e", pady=(2,0))
 
-        self.mode_frame = tk.LabelFrame(self.root, text=T("search_modules"), bg=BG, fg=TEXT, bd=1, font=f_ui(10, "bold"), relief="groove", highlightbackground=BORDER)
+        self.mode_frame = tk.LabelFrame(body, text=T("search_modules"), bg=BG, fg=TEXT, bd=1, font=f_ui(10, "bold"), relief="groove", highlightbackground=BORDER)
         self.mode_frame.pack(fill="x", padx=16, pady=(0,10))
         self.mode_vars = {}; self.mode_checkbuttons = {}
         selected_modes = load_selected_modes()
@@ -1239,7 +1572,7 @@ class Menu:
             cb = tk.Checkbutton(self.mode_frame, text=mode_label(key), variable=var, bg=BG, fg=MODE_INFO[key]["color"], activebackground=BG, activeforeground=MODE_INFO[key]["color"], selectcolor=PANEL, font=f_alt(10), anchor="w")
             cb.pack(fill="x", padx=10, pady=2); self.mode_checkbuttons[key] = cb
 
-        self.uex_frame = tk.LabelFrame(self.root, text=T("uex_settings"), bg=BG, fg=TEXT, bd=1, font=f_ui(10, "bold"), relief="groove", highlightbackground=BORDER)
+        self.uex_frame = tk.LabelFrame(body, text=T("uex_settings"), bg=BG, fg=TEXT, bd=1, font=f_ui(10, "bold"), relief="groove", highlightbackground=BORDER)
         self.uex_frame.pack(fill="x", padx=16, pady=(0,10))
         top_uex = tk.Frame(self.uex_frame, bg=BG); top_uex.pack(fill="x", padx=10, pady=(8,4))
         self.chk_market = tk.Checkbutton(top_uex, text=T("enable_market"), variable=self.market_enabled_var, command=self._toggle_market_enabled, bg=BG, fg=TEXT, activebackground=BG, activeforeground=TEXT, selectcolor=PANEL, font=f_alt(10))
@@ -1263,7 +1596,7 @@ class Menu:
         self.lbl_token_status = tk.Label(token_buttons, text="", bg=BG, fg=MUTED, font=f_alt(9))
         self.lbl_token_status.pack(side="left", padx=(12,0))
 
-        history_row = tk.Frame(self.root, bg=BG)
+        history_row = tk.Frame(body, bg=BG)
         history_row.pack(fill="x", padx=16, pady=(0, 8))
         self.lbl_history_duration = tk.Label(history_row, text=T("history_duration"), bg=BG, fg=TEXT, font=f_alt(10, "bold"))
         self.lbl_history_duration.pack(side="left")
@@ -1272,7 +1605,9 @@ class Menu:
         self.btn_history_save = tk.Button(history_row, text=T("save"), bg=PANEL, fg=ACCENT, relief="solid", bd=1,
                                   highlightbackground=BORDER, font=f_ui(9, "bold"), command=self.save_history_setting)
         self.btn_history_save.pack(side="left")
-        ocr_row = tk.Frame(self.root, bg=BG)
+        self.lbl_history_status = tk.Label(history_row, text="", bg=BG, fg=MUTED, font=f_alt(9))
+        self.lbl_history_status.pack(side="left", padx=(8, 0))
+        ocr_row = tk.Frame(body, bg=BG)
         ocr_row.pack(fill="x", padx=16, pady=(0, 8))
         self.lbl_ocr_sensitivity = tk.Label(ocr_row, text=T("ocr_sensitivity"), bg=BG, fg=TEXT, font=f_alt(10, "bold"))
         self.lbl_ocr_sensitivity.pack(side="left")
@@ -1287,7 +1622,7 @@ class Menu:
         self.lbl_ocr_status = tk.Label(ocr_row, text=ocr_sensitivity_label(self.ocr_sensitivity_var.get()), bg=BG, fg=MUTED, font=f_alt(9))
         self.lbl_ocr_status.pack(side="left", padx=(12, 0))
 
-        hotkey_row = tk.Frame(self.root, bg=BG)
+        hotkey_row = tk.Frame(body, bg=BG)
         hotkey_row.pack(fill="x", padx=16, pady=(0, 8))
         self.lbl_calibration_hotkey = tk.Label(hotkey_row, text=T("calibration_hotkey"), bg=BG, fg=TEXT, font=f_alt(10, "bold"))
         self.lbl_calibration_hotkey.pack(side="left")
@@ -1301,13 +1636,13 @@ class Menu:
         self.lbl_hotkey_status = tk.Label(hotkey_row, text="", bg=BG, fg=MUTED, font=f_alt(9))
         self.lbl_hotkey_status.pack(side="left", padx=(12, 0))
 
-        btn_frame = tk.Frame(self.root, bg=BG); btn_frame.pack(fill="x", padx=16, pady=6)
+        btn_frame = tk.Frame(body, bg=BG); btn_frame.pack(fill="x", padx=16, pady=6)
         self.btn_calibrate = tk.Button(btn_frame, text=T("calibrate_zone"), bg=PANEL, fg=ACCENT, relief="solid", bd=1, highlightbackground=BORDER, font=f_ui(11, "bold"), padx=12, pady=8, command=self.calibrate)
         self.btn_calibrate.pack(fill="x", pady=4)
         self.btn_start = tk.Button(btn_frame, text=T("start_system"), bg=ACCENT, fg=BG, relief="solid", bd=1, highlightbackground=BORDER, font=f_ui(11, "bold"), padx=12, pady=10, command=self.start)
         self.btn_start.pack(fill="x", pady=4)
 
-        extra_frame = tk.Frame(self.root, bg=BG); extra_frame.pack(fill="x", padx=16, pady=(6,6))
+        extra_frame = tk.Frame(body, bg=BG); extra_frame.pack(fill="x", padx=16, pady=(6,6))
         self.btn_guide = tk.Button(extra_frame, text=T("guide"), bg=PANEL, fg=TEXT, relief="solid", bd=1, highlightbackground=BORDER, font=f_alt(10), command=self.show_guide)
         self.btn_guide.pack(side="left")
         self.btn_donate = tk.Button(extra_frame, text=T("donate"), bg=PANEL, fg=GOLD, relief="solid", bd=1, highlightbackground=BORDER, font=f_alt(10, "bold"), command=self.open_donate)
@@ -1315,11 +1650,11 @@ class Menu:
 
         status_text = T("csv_loaded") if self.mapping else T("csv_error")
         status_fg = GREEN if self.mapping else RED
-        self.status = tk.Label(self.root, text=status_text, bg=BG, fg=status_fg, font=f_alt(9)); self.status.pack(pady=(8,6))
-        self.lbl_hint = tk.Label(self.root, text=T("calibration_hint"), bg=BG, fg=MUTED, font=f_alt(9), wraplength=560, justify="left"); self.lbl_hint.pack(padx=16, pady=(0,10))
+        self.status = tk.Label(body, text=status_text, bg=BG, fg=status_fg, font=f_alt(9)); self.status.pack(pady=(8,6))
+        self.lbl_hint = tk.Label(body, text=T("calibration_hint"), bg=BG, fg=MUTED, font=f_alt(9), wraplength=560, justify="left"); self.lbl_hint.pack(padx=16, pady=(0,10))
 
         self.refresh_token_status(); self._toggle_market_enabled()
-        footer = tk.Frame(self.root, bg=BG); footer.pack(fill="x", pady=(4, 8), padx=16)
+        footer = tk.Frame(body, bg=BG); footer.pack(fill="x", pady=(4, 8), padx=16)
         tk.Label(footer, text=APP_VERSION_LABEL, bg=BG, fg=GOLD, font=f_alt(9, "bold")).pack(side="left", anchor="w")
         center_footer = tk.Frame(footer, bg=BG)
         center_footer.pack(side="left", expand=True)
@@ -1339,7 +1674,7 @@ class Menu:
             self.hotkeys.stop()
         except Exception:
             pass
-        self.root.destroy()
+        destroy_application_window(self.root)
 
     def _start_update_check(self):
         threading.Thread(target=self._check_for_updates_worker, daemon=True).start()
@@ -1578,8 +1913,8 @@ class Menu:
         if not CONFIG_FILE.exists(): messagebox.showwarning(T("calibrate_zone"), T("calibration_hint")); return
         modes = self.get_selected_modes(); save_selected_modes(modes)
         region = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-        self.hotkeys.stop()
-        self.root.destroy(); App(region, self.mapping, modes)
+        self.close_menu()
+        App(region, self.mapping, modes)
 
 
 class App:
@@ -1591,23 +1926,11 @@ class App:
             pass
 
     def _ensure_overlay_height(self):
-        try:
-            if not self.running or self.root is None or int(self.root.winfo_exists()) != 1:
-                return
-            self.root.update_idletasks()
-            sw = self.root.winfo_screenwidth()
-            geom = self.root.geometry()
-            m = re.match(r"(\d+)x(\d+)\+(-?\d+)\+(-?\d+)", geom)
-            if m:
-                cur_w = int(m.group(1)); cur_h = int(m.group(2)); pos_x = int(m.group(3)); pos_y = int(m.group(4))
-            else:
-                cur_w, cur_h, pos_x, pos_y = 720, 900, 30, 30
-            min_w = 600; max_w = min(int(sw * 0.55), 900)
-            new_w = max(min_w, min(max_w, cur_w))
-            if abs(new_w - cur_w) > 8:
-                self.root.geometry(f"{new_w}x{cur_h}+{max(0, pos_x)}+{max(0, pos_y)}")
-        except Exception:
-            pass
+        if self.running and self.root is not None:
+            geometry = self.root.geometry()
+            fitted = fit_geometry(self.root, geometry)
+            if fitted != geometry:
+                self.root.geometry(fitted)
 
     def _ui_call(self, fn):
         self._ui_after(0, fn)
@@ -1621,27 +1944,40 @@ class App:
         except Exception:
             pass
 
-    def _keep_window_alive(self):
+    def _minimize_overlay(self):
+        self.overlay_minimized = True
+        self.root.overrideredirect(False)
         try:
-            if not self.running or self.root is None or int(self.root.winfo_exists()) != 1:
-                return
-            self.root.attributes("-topmost", False)
+            self.root.iconify()
+        except tk.TclError:
+            self.overlay_minimized = False
+            self.root.overrideredirect(True)
+
+    def _restore_overlay_frame(self, event):
+        if event.widget is self.root and self.overlay_minimized and self.root.state() == "normal":
+            self.overlay_minimized = False
+            self.root.after_idle(self._restore_overlay_frame_style)
+
+    def _restore_overlay_frame_style(self):
+        if self.running and not self.overlay_minimized:
+            self.root.overrideredirect(True)
             self.root.attributes("-topmost", True)
-            self.root.lift()
-        except Exception:
-            pass
-        self._ui_after(1200, self._keep_window_alive)
 
     def _calibrate_from_overlay(self):
+        if self.selecting_radar_area:
+            return
+        self.selecting_radar_area = True
         try:
             self.root.withdraw()
             selector = RegionSelector(self.root)
             if selector.result:
-                self.region = selector.result
                 CONFIG_FILE.write_text(json.dumps(selector.result, indent=2), encoding="utf-8")
-                self._show_overlay()
+                self.region = selector.result
+                self.reset_detection()
         except Exception as e:
-            self._ui_call(lambda err=str(e): _safe_widget_call(self.info_label, lambda: self.info_label.config(text=f"{T('ocr_error')} {err}", fg=RED)))
+            self.info_label.config(text=f"{T('ocr_error')} {e}", fg=RED)
+        finally:
+            self.selecting_radar_area = False
             self._show_overlay()
 
     def _register_app_hotkeys(self):
@@ -1661,9 +1997,9 @@ class App:
         self.market_enabled = load_market_enabled(); self.market_client = UEXMarketClient(token=load_uex_token()); self.market_request_id = 0; self.current_market_material = None; self.current_market_kind = None
         self.hotkeys = GlobalHotkeyManager()
 
-        self.root = tk.Tk(); self.root.title(T("app_title")); self.root.configure(bg=BG); self.root.attributes("-topmost", True); self.root.geometry(load_overlay_geometry()); self.root.overrideredirect(True); _load_icon(self.root)
-        try: self.root.attributes("-alpha", 0.85)
-        except Exception: pass
+        self.root = tk.Tk(); self.root.title(T("app_title")); self.root.configure(bg=BG); self.root.attributes("-topmost", True); self.root.geometry(fit_geometry(self.root, load_overlay_geometry())); self.root.overrideredirect(True); _load_icon(self.root)
+        self.overlay_minimized = False
+        self.root.bind("<Map>", self._restore_overlay_frame)
         self._drag_x = 0; self._drag_y = 0
         self._resize_start_x = 0; self._resize_start_y = 0; self._resize_start_w = 0; self._resize_start_h = 0
 
@@ -1672,20 +2008,47 @@ class App:
         self.lbl_overlay_title = tk.Label(top, text=f"{T('app_title').upper()} · {APP_VERSION_LABEL}", bg=PANEL_2, fg=ACCENT, font=f_ui(10, "bold")); self.lbl_overlay_title.pack(side="left", padx=8)
         tk.Button(top, text="↻", bg=PANEL_2, fg=TEXT, relief="flat", command=self.reset_detection, font=f_ui(10, "bold")).pack(side="right", padx=2)
         tk.Button(top, text="×", bg=PANEL_2, fg=RED, relief="flat", command=self.close, font=f_ui(11, "bold")).pack(side="right", padx=2)
+        tk.Button(top, text="−", bg=PANEL_2, fg=TEXT, relief="flat",
+                  command=self._minimize_overlay, font=f_ui(11, "bold")).pack(side="right", padx=2)
         tk.Button(top, text="≡", bg=PANEL_2, fg=TEXT, relief="flat", command=self.back_to_menu, font=f_ui(10, "bold")).pack(side="right", padx=2)
 
-        mode_frame = tk.Frame(self.root, bg=BG); mode_frame.pack(fill="x", padx=8, pady=(6,3))
+        tk.Button(top, text="Zona" if LANG == "es" else "Area", bg=PANEL_2, fg=ACCENT,
+                  relief="flat", command=self._calibrate_from_overlay,
+                  font=f_ui(9, "bold")).pack(side="right", padx=2)
+
+        grip = tk.Label(self.root, text="◢", bg=BG, fg=BORDER, font=f_mono(10), cursor="size_nw_se")
+        grip.pack(side="bottom", anchor="se", padx=2, pady=1)
+        grip.bind("<ButtonPress-1>", self._start_resize)
+        grip.bind("<B1-Motion>", self._do_resize)
+
+        self._configure_overlay_styles()
+        notebook = ttk.Notebook(self.root, style="Pitipen.TNotebook")
+        notebook.pack(fill="both", expand=True)
+        scanner = tk.Frame(notebook, bg=BG)
+        notebook.add(scanner, text="Escáner" if LANG == "es" else "Scanner")
+        self.locations_tab = tk.Frame(notebook, bg=BG)
+        notebook.add(self.locations_tab, text="Ubicaciones" if LANG == "es" else "Locations")
+        self._build_locations_tab()
+        comparison_tab = tk.Frame(notebook, bg=BG)
+        notebook.add(comparison_tab, text="Comparar minerales" if LANG == "es" else "Compare minerals")
+        self._build_comparison_tab(comparison_tab)
+        body = scrollable_frame(scanner)
+        mode_frame = tk.Frame(body, bg=BG); mode_frame.pack(fill="x", padx=8, pady=(6,3))
         self.mode_vars = {}; self.mode_checkbuttons = {}
         for key in ["asteroid","material","hand","salvage"]:
             var = tk.BooleanVar(value=(key in self.active_modes)); self.mode_vars[key] = var
             cb = tk.Checkbutton(mode_frame, text=mode_label(key), variable=var, command=self.apply_mode_selection, bg=BG, fg=MODE_INFO[key]["color"], activebackground=BG, activeforeground=MODE_INFO[key]["color"], selectcolor=PANEL, font=f_alt(9))
-            cb.pack(side="left", padx=3); self.mode_checkbuttons[key] = cb
+            row, column = divmod(len(self.mode_checkbuttons), 2)
+            cb.grid(row=row, column=column, sticky="w", padx=3)
+            self.mode_checkbuttons[key] = cb
 
-        val_frame = tk.Frame(self.root, bg=BG); val_frame.pack(fill="x", padx=8, pady=(2,0))
+        self._build_favorites(body)
+
+        val_frame = tk.Frame(body, bg=BG); val_frame.pack(fill="x", padx=8, pady=(2,0))
         self.lbl_value = tk.Label(val_frame, text=T("value"), bg=BG, fg=MUTED, font=f_ui(8)); self.lbl_value.pack(anchor="w")
         self.val_label = tk.Label(val_frame, text="—", bg=BG, fg=ACCENT, font=f_mono(22, "bold"), anchor="w"); self.val_label.pack(fill="x")
 
-        manual = tk.Frame(self.root, bg=BG); manual.pack(fill="x", padx=8, pady=4)
+        manual = tk.Frame(body, bg=BG); manual.pack(fill="x", padx=8, pady=4)
         self.manual_var = tk.StringVar()
         entry = tk.Entry(manual, textvariable=self.manual_var, bg=PANEL, fg=MUTED, insertbackground=TEXT, relief="solid", bd=1, font=f_mono(11))
         entry.pack(side="left", fill="x", expand=True, padx=(0,6))
@@ -1702,34 +2065,582 @@ class App:
         entry.bind("<FocusOut>", _on_focus_out)
         self.btn_apply = tk.Button(manual, text=T("apply"), bg=ACCENT, fg=BG, relief="solid", bd=1, highlightbackground=BORDER, command=self.apply_manual, font=f_ui(9, "bold")); self.btn_apply.pack(side="left")
 
-        self.info_label = tk.Label(self.root, text=T("scanning"), bg=BG, fg=MUTED, font=f_alt(9), anchor="w", justify="left"); self.info_label.pack(fill="x", padx=8, pady=(0,2))
-        self.history_hint_label = tk.Label(self.root, text=T("click_history_hint"), bg=BG, fg=MUTED, font=f_alt(8), anchor="w", justify="left")
+        self.info_label = tk.Label(body, text=T("scanning"), bg=BG, fg=MUTED, font=f_alt(9), anchor="w", justify="left"); self.info_label.pack(fill="x", padx=8, pady=(0,2))
+        self.history_hint_label = tk.Label(body, text=T("click_history_hint"), bg=BG, fg=MUTED, font=f_alt(8), anchor="w", justify="left")
         self.history_hint_label.pack(fill="x", padx=8, pady=(0,4))
-        self.result_frame = tk.Frame(self.root, bg=BG); self.result_frame.pack(fill="x", padx=8, pady=(0,8))
-        self.market_frame = tk.Frame(self.root, bg=BG); self.market_frame.pack(fill="both", expand=True, padx=8, pady=(0,8))
+        self.result_frame = tk.Frame(body, bg=BG); self.result_frame.pack(fill="x", padx=8, pady=(0,8))
+        self.market_frame = tk.Frame(body, bg=BG); self.market_frame.pack(fill="both", expand=True, padx=8, pady=(0,8))
         market_header = tk.Frame(self.market_frame, bg=BG); market_header.pack(fill="x", pady=(0,4))
         self.lbl_market_title = tk.Label(market_header, text=T("market_uex"), bg=BG, fg=ACCENT, font=f_ui(10, "bold")); self.lbl_market_title.pack(side="left")
         self.market_status = tk.Label(market_header, text=T("market_disabled") if not self.market_enabled else T("no_material_selected"), bg=BG, fg=MUTED, font=f_alt(8)); self.market_status.pack(side="right")
         self.market_error = tk.Label(self.market_frame, text="", bg=BG, fg=RED, font=f_alt(8), anchor="w", justify="left", wraplength=680); self.market_error.pack(fill="x", pady=(0,4))
         self.market_cards = tk.Frame(self.market_frame, bg=BG); self.market_cards.pack(fill="both", expand=True)
 
-        grip = tk.Label(self.root, text="◢", bg=BG, fg=BORDER, font=f_mono(10), cursor="size_nw_se")
-        grip.pack(side="bottom", anchor="se", padx=2, pady=1)
-        grip.bind("<ButtonPress-1>", self._start_resize)
-        grip.bind("<B1-Motion>", self._do_resize)
-
+        self.selecting_radar_area = False
         self.monitor_thread = threading.Thread(target=self._monitor_loop, daemon=True); self.monitor_thread.start()
         self._register_app_hotkeys()
         self._ui_after(200, self._ensure_overlay_height)
         self._ui_after(500, self._cleanup_old_detections)
-        self._ui_after(1200, self._keep_window_alive)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self.root.bind("<Alt-F4>", lambda event: self.close())
         self.root.mainloop()
+
+    def _configure_overlay_styles(self):
+        style = ttk.Style(self.root)
+        style.theme_use("clam")
+        style.configure("Pitipen.TNotebook", background=BG, borderwidth=0)
+        style.configure("Pitipen.TNotebook.Tab", background=PANEL, foreground=TEXT,
+                        font=f_ui(9, "bold"), padding=(10, 6))
+        style.map("Pitipen.TNotebook.Tab", background=[("selected", PANEL_2)],
+                  foreground=[("selected", ACCENT)])
+        style.configure("Pitipen.TCombobox", background=PANEL, fieldbackground=PANEL,
+                        foreground=TEXT, arrowcolor=ACCENT, bordercolor=BORDER)
+        style.map("Pitipen.TCombobox", fieldbackground=[("readonly", PANEL), ("disabled", BG)],
+                  foreground=[("disabled", MUTED), ("readonly", TEXT)], selectbackground=[("readonly", PANEL)],
+                  selectforeground=[("readonly", TEXT)])
+        self.root.option_add("*TCombobox*Listbox.background", PANEL)
+        self.root.option_add("*TCombobox*Listbox.foreground", TEXT)
+        self.root.option_add("*TCombobox*Listbox.selectBackground", ACCENT)
+        self.root.option_add("*TCombobox*Listbox.selectForeground", BG)
+        self.root.option_add("*TCombobox*Listbox.font", f_alt(10))
+        style.configure("Pitipen.Treeview", background=PANEL, fieldbackground=PANEL, foreground=TEXT,
+                        font=f_alt(10), rowheight=25, borderwidth=0)
+        style.configure("Pitipen.Treeview.Heading", background=PANEL_2, foreground=ACCENT,
+                        font=f_ui(9, "bold"), bordercolor=BORDER)
+        style.map("Pitipen.Treeview", background=[("selected", ACCENT)], foreground=[("selected", BG)])
+        style.map("Pitipen.Treeview.Heading", background=[("active", PANEL)])
+        style.configure("Pitipen.Vertical.TScrollbar", background=PANEL, troughcolor=BG,
+                        bordercolor=BORDER, arrowcolor=TEXT, lightcolor=PANEL, darkcolor=PANEL)
+        style.map("Pitipen.Vertical.TScrollbar", background=[("active", BORDER)])
+
+    def _build_locations_tab(self):
+        tab = self.locations_tab
+        self.location_catalogs = {}
+        self.wiki_location_cache = {}
+        self.location_result = Queue()
+        self.refinery_cache = None
+        self.refinery_request = None
+        self.refinery_reports = None
+        self.refinery_mineral = None
+        self.refinery_error = False
+        self.loaded_locations = []
+        self.location_summary = ""
+        self.loaded_mineral = None
+        self.comparison_minerals = {}
+        self.location_system_var = tk.StringVar(master=self.root, value="Todos" if LANG == "es" else "All")
+        options = {mineral_name_key(name): name for name in SURFACE_MINING_MATERIALS}
+        options.update({key: name for key, (name, _) in favorite_signatures(self.mapping).items()})
+        controls = tk.Frame(tab, bg=BG)
+        controls.pack(fill="x", padx=6, pady=6)
+        names = sorted(options.values(), key=str.casefold)
+        self.location_mineral = ttk.Combobox(controls, values=names, state="readonly",
+                                             style="Pitipen.TCombobox", font=f_alt(10))
+        self.location_mineral.bind("<<ComboboxSelected>>", self._enable_location_lookup)
+        self.location_mineral.configure(width=12)
+        self.location_mineral.pack(side="left", fill="x", expand=True)
+        self.location_button = tk.Button(controls, text="Consultar" if LANG == "es" else "Look up",
+                                         command=self._load_locations, bg=PANEL, fg=ACCENT,
+                                         activebackground=PANEL_2, activeforeground=ACCENT,
+                                         disabledforeground=MUTED, font=f_ui(9, "bold"),
+                                         relief="solid", bd=1, padx=6, pady=2)
+        self.location_button.configure(state="disabled")
+        self.location_button.pack(side="left", padx=(6, 0))
+        self.clear_locations_button = tk.Button(
+            controls, text="Limpiar filtros" if LANG == "es" else "Clear filters",
+            command=self._clear_location_filters, bg=PANEL, fg=ACCENT,
+            activebackground=PANEL_2, activeforeground=ACCENT, disabledforeground=MUTED,
+            font=f_ui(9, "bold"), relief="solid", bd=1, padx=6, pady=2)
+        self.clear_locations_button.pack(side="left", padx=(6, 0))
+        self.add_mineral_button = tk.Button(
+            controls, text="Añadir mineral" if LANG == "es" else "Add mineral",
+            command=self._add_comparison_mineral, bg=PANEL, fg=ACCENT,
+            activebackground=PANEL_2, activeforeground=ACCENT, disabledforeground=MUTED,
+            font=f_ui(9, "bold"), relief="solid", bd=1, padx=6, pady=2, state="disabled")
+        self.add_mineral_button.pack(side="left", padx=(6, 0))
+        filters = tk.Frame(tab, bg=BG)
+        filters.pack(fill="x", padx=6, pady=(0, 6))
+        tk.Label(filters, text="Sistema" if LANG == "es" else "System",
+                 bg=BG, fg=TEXT, font=f_alt(9)).pack(side="left", padx=(0, 6))
+        self.location_system = ttk.Combobox(
+            filters, values=(("Todos" if LANG == "es" else "All"), *LOCATION_SYSTEMS),
+            textvariable=self.location_system_var, state="readonly", width=12,
+            style="Pitipen.TCombobox", font=f_alt(10))
+        self.location_system.current(0)
+        self.location_system.bind("<<ComboboxSelected>>", self._change_location_system)
+        self.location_system.pack(side="left")
+        self.location_status = tk.Label(tab, bg=BG, fg=MUTED, anchor="w", wraplength=365,
+                                        justify="left", font=f_alt(9))
+        self.location_status.pack(fill="x", padx=6)
+        self.refinery_panel = tk.LabelFrame(tab, text="Mejores refinerías · UEX" if LANG == "es" else "Best refineries · UEX",
+                                           bg=PANEL, fg=ACCENT, font=f_ui(9, "bold"),
+                                           bd=1, relief="groove")
+        self.refinery_text = tk.Label(self.refinery_panel, bg=PANEL, fg=TEXT, font=f_alt(9),
+                                      anchor="w", justify="left", wraplength=365)
+        self.refinery_text.pack(fill="x", padx=6, pady=4)
+        table = tk.Frame(tab, bg=BG)
+        table.pack(fill="both", expand=True, padx=6, pady=6)
+        self.location_rows = ttk.Treeview(table, columns=("type", "location", "chance"),
+                                          show="headings", style="Pitipen.Treeview")
+        columns = [
+            ("type", "Método / tipo" if LANG == "es" else "Method / type", 108),
+            ("location", "Ubicación" if LANG == "es" else "Location", 220),
+            ("chance", "Aparición %" if LANG == "es" else "Spawn %", 88),
+        ]
+        for key, label, width in columns:
+            self.location_rows.heading(key, text=label)
+            self.location_rows.column(key, width=width, stretch=key == "location")
+        scrollbar = ttk.Scrollbar(table, orient="vertical", command=self.location_rows.yview,
+                                  style="Pitipen.Vertical.TScrollbar")
+        self.location_rows.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        self.location_rows.pack(side="left", fill="both", expand=True)
+
+    def _enable_location_lookup(self, event):
+        self.location_button.configure(state="normal")
+        self._update_add_mineral_button()
+
+    def _update_add_mineral_button(self):
+        mineral = self.location_mineral.get()
+        available = mineral and mineral not in self.comparison_minerals
+        state = "normal" if available and not self.location_mineral.instate(["disabled"]) else "disabled"
+        self.add_mineral_button.configure(state=state)
+
+    def _change_location_system(self, event=None):
+        self._render_filtered_locations()
+        self._render_refineries()
+        self._render_comparison()
+
+    def _add_comparison_mineral(self):
+        mineral = self.location_mineral.get()
+        if not mineral or mineral in self.comparison_minerals:
+            return
+        if mineral == self.loaded_mineral:
+            self.comparison_minerals[mineral] = self.loaded_locations
+            self._update_add_mineral_button()
+            self._render_comparison()
+        else:
+            self._load_locations(add_to_comparison=True)
+
+    def _clear_location_filters(self):
+        self.location_mineral.set("")
+        self.location_system.current(0)
+        self.loaded_locations = []
+        self.loaded_mineral = None
+        self.location_summary = ""
+        self.refinery_request = None
+        self.refinery_mineral = None
+        self._change_location_system()
+        self.location_button.configure(state="disabled")
+        self._update_add_mineral_button()
+
+    def _load_locations(self, add_to_comparison=False):
+        mineral = self.location_mineral.get()
+        self.location_button.configure(state="disabled")
+        self.location_mineral.state(["disabled"])
+        self._update_add_mineral_button()
+        self.loaded_mineral = None
+        self.clear_locations_button.configure(state="disabled")
+        self.loaded_locations = []
+        self.location_summary = ""
+        self._render_filtered_locations()
+        self.location_system.state(["disabled"])
+        self.location_status.configure(text="Consultando ubicaciones…" if LANG == "es" else "Loading locations…")
+        token = load_uex_token()
+        threading.Thread(target=self._fetch_locations, args=(mineral, token), daemon=True).start()
+        self._load_refineries(mineral, token)
+        self.root.after(100, self._poll_locations, mineral, add_to_comparison)
+
+    def _load_refineries(self, mineral, token):
+        self.refinery_mineral = mineral
+        self.refinery_reports = None
+        self.refinery_error = False
+        result = Queue()
+        self.refinery_request = result
+        self._render_refineries()
+        threading.Thread(target=self._fetch_refineries, args=(result, token), daemon=True).start()
+        self.root.after(100, self._poll_refineries, result)
+
+    def _fetch_refineries(self, result, token):
+        cached = self.refinery_cache
+        if cached is not None and time.monotonic() - cached[0] < UEX_CACHE_TTL:
+            result.put((cached[1], False))
+            return
+
+        headers = {"Accept": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        try:
+            response = requests.get("https://api.uexcorp.uk/2.0/refineries_yields",
+                                    headers=headers, timeout=UEX_HTTP_TIMEOUT)
+            response.raise_for_status()
+            payload = response.json()
+            if payload.get("status") != "ok" or not isinstance(payload.get("data"), list):
+                raise UEXMarketError("Unexpected UEX refinery response")
+            reports = payload["data"]
+            self.refinery_cache = (time.monotonic(), reports)
+            result.put((reports, False))
+        except (requests.RequestException, ValueError, AttributeError, UEXMarketError):
+            result.put(([], True))
+
+    def _poll_refineries(self, result):
+        if self.refinery_request is not result:
+            return
+        try:
+            self.refinery_reports, self.refinery_error = result.get_nowait()
+        except Empty:
+            self.root.after(100, self._poll_refineries, result)
+            return
+        self._render_refineries()
+
+    def _render_refineries(self):
+        if self.refinery_mineral is None:
+            self.refinery_panel.pack_forget()
+            return
+        self.refinery_panel.pack(fill="x", padx=6, pady=(2, 0), after=self.location_status)
+        spanish = LANG == "es"
+        if self.refinery_reports is None:
+            text = "Consultando rendimientos…" if spanish else "Loading refinery yields…"
+        elif self.refinery_error:
+            text = "No se pudo consultar UEX." if spanish else "Could not load UEX data."
+        else:
+            system = self.location_system_var.get()
+            system = system.casefold() if system in LOCATION_SYSTEMS else ""
+            ranked = rank_refineries(self.refinery_reports, self.refinery_mineral, system)
+            if ranked:
+                lines = [f"{bonus:+g} %  ·  {station} ({system_name})" if system_name
+                         else f"{bonus:+g} %  ·  {station}" for station, system_name, bonus in ranked]
+                text = "\n".join(lines)
+            else:
+                text = ("Sin datos de rendimiento para este mineral en el filtro actual." if spanish
+                        else "No refinery yield data for this mineral under the current filter.")
+        self.refinery_text.configure(text=text)
+
+    def _fetch_wiki_locations(self, name):
+        cached = self.wiki_location_cache.get(name)
+        if cached is not None and time.monotonic() - cached[0] < 3600:
+            return cached[1]
+
+        with requests.Session() as session:
+            def get_commodity(identifier):
+                response = session.get(f"https://api.star-citizen.wiki/api/commodities/{identifier}",
+                                       headers={"Accept": "application/json"}, timeout=UEX_HTTP_TIMEOUT)
+                if response.status_code == 404:
+                    return None
+                response.raise_for_status()
+                return response.json()["data"]
+
+            rows = wiki_mineral_locations(name, get_commodity)
+        self.wiki_location_cache[name] = (time.monotonic(), rows)
+        return rows
+
+    def _fetch_locations(self, mineral, token):
+        errors = (requests.RequestException, ValueError, TypeError, KeyError, AttributeError)
+        try:
+            wiki_rows = self._fetch_wiki_locations(mineral)
+        except errors:
+            wiki_rows = []
+        if wiki_rows:
+            self.location_result.put((wiki_rows, "wiki", None))
+            return
+
+        try:
+            with requests.Session() as session:
+                def get_catalog(endpoint):
+                    cached_at, rows = self.location_catalogs.get(endpoint, (0, []))
+                    if time.monotonic() - cached_at >= 3600 or endpoint not in self.location_catalogs:
+                        headers = {"Accept": "application/json"}
+                        if token:
+                            headers["Authorization"] = f"Bearer {token}"
+                        response = session.get(f"https://api.uexcorp.uk/2.0/{endpoint}",
+                                               headers=headers, timeout=UEX_HTTP_TIMEOUT)
+                        response.raise_for_status()
+                        payload = response.json()
+                        if payload.get("status") != "ok" or not isinstance(payload.get("data"), list):
+                            raise UEXMarketError("Unexpected UEX response")
+                        rows = payload["data"]
+                        self.location_catalogs[endpoint] = (time.monotonic(), rows)
+                    return rows
+
+                locations = mineral_locations(get_catalog("commodities"), mineral_name_key(mineral), get_catalog)
+            self.location_result.put((locations, "uex", None))
+        except errors + (UEXMarketError,) as error:
+            response = getattr(error, "response", None)
+            self.location_result.put(([], "uex", f"HTTP {response.status_code}" if response is not None else "UEX"))
+
+    def _poll_locations(self, mineral, add_to_comparison):
+        try:
+            locations, source, error = self.location_result.get_nowait()
+        except Empty:
+            self.root.after(100, self._poll_locations, mineral, add_to_comparison)
+            return
+        self.location_button.configure(state="normal")
+        self.location_mineral.state(["!disabled"])
+        self.clear_locations_button.configure(state="normal")
+        self.location_system.state(["!disabled"])
+        spanish = LANG == "es"
+        if error:
+            status = f"Consulta fallida ({error})." if spanish else f"Lookup failed ({error})."
+        elif source == "wiki":
+            status = ("Star Citizen Wiki · % entre los depósitos de cada método."
+                      if spanish else "Star Citizen Wiki · % among deposits for each method.")
+        elif locations:
+            status = ("UEX · Ubicaciones sin datos de aparición."
+                      if spanish else "UEX · Locations without spawn data.")
+        else:
+            status = ("No se encontraron ubicaciones." if spanish else "No locations found.")
+        self.loaded_locations = locations
+        self.location_summary = status
+        if not error:
+            self.loaded_mineral = mineral
+            if add_to_comparison:
+                self.comparison_minerals[mineral] = locations
+        self._update_add_mineral_button()
+        self._change_location_system()
+
+    def _render_filtered_locations(self, event=None):
+        spanish = LANG == "es"
+        system = self.location_system.get().casefold() if self.location_system.current() > 0 else ""
+        locations = filter_locations_by_system(self.loaded_locations, system)
+        self.location_rows.delete(*self.location_rows.get_children())
+        status = self.location_summary
+        if self.loaded_locations and not locations:
+            status = ("Sin resultados en este sistema." if spanish else "No results in this system.")
+        self.location_status.configure(text=status)
+        location_types = dict(zip(UEX_LOCATION_FIELDS,
+                                  ("Sistema", "Planeta", "Luna", "Punto de interés", "Órbita") if spanish
+                                  else ("System", "Planet", "Moon", "Point of interest", "Orbit")))
+        for kind, location, chance, _system in locations:
+            self.location_rows.insert("", "end", values=(
+                location_types.get(kind, location_method_label(kind)), location, location_percent(chance)
+            ))
+
+    def _build_comparison_tab(self, tab):
+        spanish = LANG == "es"
+        controls = tk.Frame(tab, bg=BG)
+        controls.pack(fill="x", padx=8, pady=6)
+        tk.Label(controls, text="Sistema" if spanish else "System", bg=BG, fg=TEXT,
+                 font=f_alt(9)).pack(side="left", padx=(0, 6))
+        systems = ttk.Combobox(controls, values=(("Todos" if spanish else "All"), *LOCATION_SYSTEMS),
+                               textvariable=self.location_system_var, state="readonly",
+                               width=12, style="Pitipen.TCombobox", font=f_alt(10))
+        systems.pack(side="left")
+        systems.bind("<<ComboboxSelected>>", self._change_location_system)
+        tk.Button(controls, text="Limpiar lista" if spanish else "Clear list",
+                  command=self._clear_comparison, bg=PANEL, fg=ACCENT, relief="solid",
+                  bd=1, font=f_ui(9, "bold")).pack(side="right")
+        self.comparison_body = scrollable_frame(tab)
+        self._render_comparison()
+
+    def _clear_comparison(self):
+        self.comparison_minerals.clear()
+        self._update_add_mineral_button()
+        self._render_comparison()
+
+    def _remove_comparison_mineral(self, mineral):
+        self.comparison_minerals.pop(mineral, None)
+        self._update_add_mineral_button()
+        self._render_comparison()
+
+    def _render_comparison(self):
+        body = self.comparison_body
+        for widget in body.winfo_children():
+            widget.destroy()
+        spanish = LANG == "es"
+
+        def label(parent, text, color=TEXT, heading=False):
+            return tk.Label(parent, text=text, bg=PANEL, fg=color, justify="left", anchor="w",
+                            font=f_ui(9, "bold") if heading else f_alt(10), wraplength=350)
+
+        if not self.comparison_minerals:
+            text = "Añade minerales desde Ubicaciones." if spanish else "Add minerals from Locations."
+            label(body, text, MUTED).pack(fill="x", padx=8, pady=6)
+            return
+
+        system = self.location_system_var.get()
+        system = system.casefold() if system in LOCATION_SYSTEMS else ""
+        individual, shared = rank_mineral_locations(self.comparison_minerals, system)
+        routes = tk.Frame(body, bg=PANEL)
+        routes.pack(fill="x", padx=8, pady=4)
+        label(routes, "Mejores ubicaciones compartidas" if spanish else "Best shared locations",
+              ACCENT, True).pack(fill="x", padx=6, pady=4)
+        if not shared:
+            text = ("No hay ubicaciones con datos para dos o más minerales del mismo método."
+                    if spanish else "No locations have rates for two or more minerals with the same method.")
+            label(routes, text, MUTED).pack(fill="x", padx=6, pady=4)
+        total = len(individual)
+        for method, place, rates, average in shared:
+            coverage = f"{len(rates)}/{total}"
+            title = f"{place} · {location_method_label(method)}"
+            summary = f"{coverage} · {'Media' if spanish else 'Mean'} {location_percent(average)}"
+            if len(rates) < total:
+                summary += " · Cobertura parcial" if spanish else " · Partial coverage"
+            details = ", ".join(f"{name}: {location_percent(rates[name]) if name in rates else ('Sin datos' if spanish else 'No data')}"
+                                for name in individual)
+            label(routes, title, TEXT, True).pack(fill="x", padx=6, pady=(5, 0))
+            label(routes, summary, GOLD).pack(fill="x", padx=6)
+            label(routes, details).pack(fill="x", padx=6, pady=(0, 4))
+
+        for mineral, rows in individual.items():
+            card = tk.Frame(body, bg=PANEL)
+            card.pack(fill="x", padx=8, pady=4)
+            header = tk.Frame(card, bg=PANEL)
+            header.pack(fill="x", padx=6, pady=4)
+            label(header, mineral, ACCENT, True).pack(side="left")
+            tk.Button(header, text="Quitar" if spanish else "Remove",
+                      command=lambda name=mineral: self._remove_comparison_mineral(name),
+                      bg=PANEL_2, fg=TEXT, relief="flat", font=f_ui(9, "bold")).pack(side="right")
+            if not rows:
+                label(card, "Sin datos de aparición." if spanish else "No spawn data.", MUTED).pack(fill="x", padx=6)
+            for method, place, chance in rows:
+                label(card, f"{location_percent(chance)} · {place} · {location_method_label(method)}").pack(fill="x", padx=6, pady=2)
+
+    def _build_favorites(self, parent):
+        preferences = load_prefs()
+        self.favorite_catalog = favorite_signatures(self.mapping)
+        selected = preferences.get("__favorite_minerals__", [])
+        controls = tk.Frame(parent, bg=BG)
+        controls.pack(fill="x", padx=8)
+        dropdown = tk.Menubutton(controls, text="Minerales favoritos ▾" if LANG == "es" else "Favorite minerals ▾",
+                                 bg=PANEL, fg=ACCENT, activebackground=PANEL_2, activeforeground=ACCENT,
+                                 font=f_ui(9, "bold"), relief="solid", bd=1, padx=6, pady=2)
+        dropdown.pack(side="left")
+        menu = tk.Menu(dropdown, tearoff=False, bg=PANEL, fg=TEXT,
+                       activebackground=PANEL_2, activeforeground=ACCENT, font=f_alt(10))
+        dropdown.configure(menu=menu)
+        self.favorite_vars = {}
+        for key, (name, _) in sorted(self.favorite_catalog.items()):
+            variable = tk.BooleanVar(master=self.root, value=key in selected)
+            self.favorite_vars[key] = variable
+            menu.add_checkbutton(label=name, variable=variable, command=self._save_favorites)
+
+        self.banner_enabled = tk.BooleanVar(master=self.root, value=preferences.get("__favorite_banner__", False))
+        tk.Checkbutton(controls, text="Banner" if LANG == "es" else "Signature banner",
+                       variable=self.banner_enabled, command=self._save_favorites, bg=BG, fg=TEXT,
+                       activebackground=BG, activeforeground=TEXT, selectcolor=PANEL,
+                       font=f_alt(9)).pack(side="left", padx=6)
+        tk.Button(controls, text="Limpiar filtros" if LANG == "es" else "Clear filters",
+                  command=self._clear_favorite_filters, bg=PANEL, fg=ACCENT,
+                  activebackground=PANEL_2, activeforeground=ACCENT, font=f_ui(9, "bold"),
+                  relief="solid", bd=1, padx=6, pady=2).pack(side="left")
+        self.favorite_banner_window = None
+        self.alert_banner = tk.Label(parent, bg=PANEL, fg=GREEN, justify="left", anchor="w", wraplength=365)
+        self.alert_banner.pack(fill="x", padx=8)
+        self.alert_timer = None
+        self.favorite_popup = None
+        self.last_favorite_alert = None
+        self._render_favorite_banner()
+
+    def _selected_favorites(self):
+        return [key for key, variable in self.favorite_vars.items() if variable.get()]
+
+    def _save_favorites(self):
+        preferences = load_prefs()
+        preferences["__favorite_minerals__"] = self._selected_favorites()
+        preferences["__favorite_banner__"] = self.banner_enabled.get()
+        save_prefs(preferences)
+        self.last_favorite_alert = None
+        self._render_favorite_banner()
+
+    def _clear_favorite_filters(self):
+        for variable in self.favorite_vars.values():
+            variable.set(False)
+        if self.alert_timer is not None:
+            self.root.after_cancel(self.alert_timer)
+        self._clear_favorite_alert()
+        self._save_favorites()
+
+    def _hide_favorite_banner(self):
+        self.banner_enabled.set(False)
+        self._save_favorites()
+
+    def _build_favorite_banner_window(self):
+        window = tk.Toplevel(self.root)
+        window.withdraw()
+        window.title("Firmas de radar" if LANG == "es" else "Radar signatures")
+        window.configure(bg=PANEL)
+        window.attributes("-topmost", True)
+        window.protocol("WM_DELETE_WINDOW", self._hide_favorite_banner)
+        window.geometry(fit_geometry(self.root, "460x320+55+55"))
+        scrollbar = ttk.Scrollbar(window, orient="vertical")
+        scrollbar.pack(side="right", fill="y")
+        self.favorite_banner = tk.Text(window, bg=PANEL, fg=GOLD, wrap="word",
+                                       font=f_mono(10), relief="flat", borderwidth=0,
+                                       highlightthickness=0, padx=10, pady=8,
+                                       state="disabled", yscrollcommand=scrollbar.set)
+        self.favorite_banner.tag_configure("mineral", foreground=ACCENT, font=f_ui(10, "bold"))
+        scrollbar.configure(command=self.favorite_banner.yview)
+        self.favorite_banner.pack(side="left", fill="both", expand=True)
+        self.favorite_banner_window = window
+
+    def _render_favorite_banner(self):
+        selected = self._selected_favorites()
+        if not (selected and self.banner_enabled.get()):
+            if self.favorite_banner_window is not None:
+                self.favorite_banner_window.withdraw()
+            return
+
+        values_by_signature = {}
+        for value, matches in self.lookup.items():
+            for match in matches:
+                values_by_signature.setdefault(match["signature"], set()).add(int(value))
+
+        if self.favorite_banner_window is None:
+            self._build_favorite_banner_window()
+        self.favorite_banner.configure(state="normal")
+        self.favorite_banner.delete("1.0", "end")
+        for key in selected:
+            name, signatures = self.favorite_catalog[key]
+            values = set().union(*(values_by_signature[signature] for signature in signatures))
+            numbers = ", ".join(map(str, sorted(values)[:FAVORITE_SIGNATURE_LIMIT]))
+            self.favorite_banner.insert("end", name + "\n", "mineral")
+            self.favorite_banner.insert("end", numbers + "\n\n")
+        self.favorite_banner.configure(state="disabled")
+        self.favorite_banner.yview_moveto(0)
+        if self.favorite_banner_window.state() == "withdrawn":
+            self.favorite_banner_window.deiconify()
+
+    def _notify_favorites(self, value, matches):
+        signatures = {match["signature"] for match in matches}
+        hits = [self.favorite_catalog[key][0] for key in self._selected_favorites()
+                if self.favorite_catalog[key][1] & signatures]
+        if not hits:
+            self.last_favorite_alert = None
+            return
+        event = (value, tuple(hits))
+        if event == self.last_favorite_alert:
+            return
+        self.last_favorite_alert = event
+        if self.alert_timer is not None:
+            self.root.after_cancel(self.alert_timer)
+        title = "Posible favorito" if LANG == "es" else "Possible favorite"
+        self.alert_banner.configure(text=f"{title} · {', '.join(hits)} ({value})")
+        if self.favorite_popup is not None and self.favorite_popup.winfo_exists():
+            self.favorite_popup.destroy()
+        popup = tk.Toplevel(self.root)
+        self.favorite_popup = popup
+        popup.withdraw()
+        popup.overrideredirect(True)
+        popup.attributes("-topmost", True)
+        tk.Label(popup, text=self.alert_banner["text"], bg=PANEL, fg=GREEN,
+                 font=f_alt(11, "bold"), padx=12, pady=8, wraplength=365).pack()
+        popup.update_idletasks()
+        x = min(self.root.winfo_x(), popup.winfo_screenwidth() - popup.winfo_reqwidth())
+        y = min(self.root.winfo_y() + 36, popup.winfo_screenheight() - popup.winfo_reqheight() - 40)
+        popup.geometry(f"+{max(0, x)}+{max(0, y)}")
+        popup.deiconify()
+        self.alert_timer = self.root.after(3600, self._clear_favorite_alert)
+
+    def _clear_favorite_alert(self):
+        self.alert_timer = None
+        if self.favorite_popup is not None and self.favorite_popup.winfo_exists():
+            self.favorite_popup.destroy()
+        self.favorite_popup = None
+        self.alert_banner.configure(text="")
 
     def _start_drag(self, event): self._drag_x = event.x; self._drag_y = event.y
     def _do_drag(self, event):
         x = self.root.winfo_x() + event.x - self._drag_x; y = self.root.winfo_y() + event.y - self._drag_y
-        self.root.geometry(f"+{x}+{y}")
+        self.root.geometry(fit_geometry(self.root, f"{self.root.winfo_width()}x{self.root.winfo_height()}+{x}+{y}"))
 
     def _start_resize(self, event):
         self._resize_start_x = event.x_root; self._resize_start_y = event.y_root
@@ -1737,8 +2648,9 @@ class App:
 
     def _do_resize(self, event):
         dx = event.x_root - self._resize_start_x; dy = event.y_root - self._resize_start_y
-        new_w = max(600, self._resize_start_w + dx); new_h = max(400, self._resize_start_h + dy)
-        self.root.geometry(f"{new_w}x{new_h}+{self.root.winfo_x()}+{self.root.winfo_y()}")
+        new_w = self._resize_start_w + dx
+        new_h = self._resize_start_h + dy
+        self.root.geometry(fit_geometry(self.root, f"{max(1, new_w)}x{max(1, new_h)}+{self.root.winfo_x()}+{self.root.winfo_y()}"))
 
     def apply_mode_selection(self):
         modes = {k for k,v in self.mode_vars.items() if v.get()}
@@ -1827,6 +2739,7 @@ class App:
         threading.Thread(target=self._fetch_market_data, args=(material_name, current_id), daemon=True).start()
 
     def reset_detection(self):
+        self.last_favorite_alert = None
         self.confirmed_value = None; self.history = []; self.last_seen_time = 0; self.recent_detections = []; self.current_market_material = None; self.market_request_id += 1
         self.val_label.config(text="—", fg=ACCENT); self.info_label.config(text=T("scanning"), fg=MUTED)
         self.market_status.config(text=T("market_disabled") if not self.market_enabled else T("no_material_selected"), fg=MUTED)
@@ -1836,24 +2749,18 @@ class App:
         self._ui_after(10, self._ensure_overlay_height)
 
     def close(self):
+        if self.root is None:
+            return
         self.running = False
         try: self.hotkeys.stop()
         except Exception: pass
         try: save_overlay_geometry(self.root.geometry())
         except Exception: pass
-        try: self.root.destroy()
-        except Exception: pass
+        destroy_application_window(self.root)
         self.root = None
 
     def back_to_menu(self):
-        self.running = False
-        try: self.hotkeys.stop()
-        except Exception: pass
-        try: save_overlay_geometry(self.root.geometry())
-        except Exception: pass
-        try: self.root.destroy()
-        except Exception: pass
-        self.root = None
+        self.close()
         Menu()
 
     def _cleanup_old_detections(self):
@@ -1863,6 +2770,8 @@ class App:
         now = time.time()
         if self.recent_detections and (now - self.recent_detections[-1]["ts"] > self.history_duration):
             self.recent_detections = []; self.confirmed_value = None
+            if now - self.last_seen_time > HOLD_LAST_DETECTION:
+                self.last_favorite_alert = None
             self.val_label.config(text="—", fg=ACCENT)
             self.info_label.config(text=T("no_new_detection_30s"), fg=MUTED)
             for w in self.result_frame.winfo_children(): w.destroy()
@@ -2179,6 +3088,7 @@ class App:
         if self.recent_detections and self.recent_detections[-1]["value"] == value_str: self.recent_detections[-1] = item
         else: self.recent_detections.append(item)
         self.recent_detections = self.recent_detections[-3:]; self._render_results()
+        self._notify_favorites(value_str, matches)
 
         if not self.market_enabled or not matches: return
         primary = matches[0]
@@ -2203,8 +3113,14 @@ class App:
     def _monitor_loop(self):
         while self.running:
             try:
-                img = capture_region(self.region)
+                if self.selecting_radar_area:
+                    time.sleep(INTERVAL)
+                    continue
+                region = self.region
+                img = capture_region(region)
                 raw = read_number(img, self.lookup, self.active_modes)
+                if self.selecting_radar_area or region is not self.region:
+                    continue
                 self.history.append(raw)
                 if len(self.history) > HISTORY_SIZE: self.history.pop(0)
                 valid = [v for v in self.history if v is not None]
@@ -2225,13 +3141,13 @@ class App:
                     self._ui_call(lambda c=candidate: _safe_widget_call(self.info_label, lambda: self.info_label.config(text=f"{T('invalid_fast_read')} {c}", fg=GOLD)))
                     time.sleep(INTERVAL); continue
                 if candidate != self.confirmed_value:
-                    self._ui_call(lambda c=candidate, m=matches: self._accept_detection(c, m))
+                    self._ui_call(lambda c=candidate, m=matches, r=region: self._accept_detection(c, m) if r is self.region and not self.selecting_radar_area else None)
                 else:
                     self.last_seen_time = time.time()
                 time.sleep(INTERVAL)
             except Exception as e:
                 err = str(e)
-                _ocr_log(f"[monitor_loop] excepción: {err}")
+                _ocr_log(f"[monitor_loop] excepción:\n{traceback.format_exc()}")
                 self._ui_call(lambda err=err: _safe_widget_call(self.info_label, lambda: self.info_label.config(text=f"{T('ocr_error')} {err}", fg=RED)))
                 time.sleep(0.2)
 

@@ -1,5 +1,15 @@
 ## 🇪🇸 Español
 
+## v1.5.0
+
+- Menú y superposición adaptados al tamaño de pantalla, con desplazamiento vertical.
+- Selección múltiple de minerales favoritos, aviso emergente ante coincidencias y banner flotante y desplazable con hasta 13 firmas por mineral, de menor a mayor. Usa **Limpiar filtros** para deseleccionar todos los favoritos. El escáner sigue mostrando las demás detecciones de los modos activos.
+- En **Ubicaciones**, selecciona un mineral y pulsa **Consultar**. La tabla ordena los lugares por el porcentaje de aparición entre los depósitos de cada método, según Star Citizen Wiki. UEX aporta ubicaciones de respaldo. Los porcentajes sin datos aparecen como «—».
+
+Esta actualización está disponible como código fuente. Ejecuta `python Pitipen_Mining_System_V1.5.0.py` con Python, Tkinter y Tesseract instalados y con `Minerales.csv` en la misma carpeta. Instala las dependencias de Python con `python -m pip install opencv-python mss numpy pytesseract requests keyboard`.
+
+La validación dentro del juego en Windows y el ajuste del OCR para fondos planetarios están pendientes.
+
 ## v1.4 — Mejoras de usabilidad, OCR y sistema
 
 **Fecha de lanzamiento:** Abril 2026  
@@ -61,6 +71,16 @@ Si te gusta este proyecto y quieres apoyarlo:
 ---
 
 ## 🇬🇧 English
+
+## v1.5.0
+
+- Screen-aware menu and overlay sizing with vertical scrolling.
+- Multi-select mineral favorites, a pop-up for possible matches, and an optional movable banner with up to 13 signatures per mineral, ordered from lowest to highest. Use **Clear filters** to deselect all favorites. The scanner continues to show other detections for active modes.
+- In **Locations**, select a mineral and click **Look up**. Locations are ranked by spawn share among deposits for each mining method, using Star Citizen Wiki. UEX provides fallback locations. Missing percentages appear as “—”.
+
+This update is available as source code. Run `python Pitipen_Mining_System_V1.5.0.py` with Python, Tkinter, and Tesseract installed and `Minerales.csv` in the same folder. Install the Python dependencies with `python -m pip install opencv-python mss numpy pytesseract requests keyboard`.
+
+In-game testing on Windows and OCR tuning for planetary backgrounds are pending.
 
 ## v1.4 — Usability, OCR and system improvements
 
