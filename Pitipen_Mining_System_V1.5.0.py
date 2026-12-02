@@ -30,6 +30,7 @@ import pytesseract
 import requests
 import tkinter as tk
 from tkinter import messagebox, ttk
+from PIL import Image, ImageTk
 
 try:
     import keyboard
@@ -652,11 +653,12 @@ class GlobalHotkeyManager:
                 pass
         self._handles.clear()
 
-    def add(self, hotkey, callback):
+    def add(self, hotkey, callback, *, exclusive=False):
         if keyboard is None:
             return False
         try:
-            handle = keyboard.add_hotkey(str(hotkey).lower(), callback, suppress=False, trigger_on_release=False)
+            handle = keyboard.add_hotkey(str(hotkey).lower(), callback, suppress=exclusive and os.name == "nt",
+                                         trigger_on_release=exclusive)
             self._handles.append(handle)
             return True
         except Exception as e:
@@ -928,7 +930,9 @@ def radar_number_crops(img):
     return [(crop, angles) for _, crop, angles in sorted(candidates, key=lambda item: -item[0])[:3]]
 
 
-def read_radar_crop(crop, lookup, active_modes, angle=0):
+def read_radar_crop(crop, lookup, active_modes, angle=0, attempted=None):
+    if attempted is None:
+        attempted = set()
     gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
     for plane in (gray, *cv2.split(crop)):
         enlarged = cv2.resize(plane, None, fx=8, fy=8, interpolation=cv2.INTER_CUBIC)
@@ -943,6 +947,10 @@ def read_radar_crop(crop, lookup, active_modes, angle=0):
         binary = cv2.adaptiveThreshold(enlarged, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
                                        cv2.THRESH_BINARY_INV, 31, -4)
         prepared = cv2.copyMakeBorder(binary, 16, 16, 16, 16, cv2.BORDER_CONSTANT, value=255)
+        image_key = (prepared.shape, prepared.tobytes())
+        if image_key in attempted:
+            continue
+        attempted.add(image_key)
         text = pytesseract.image_to_string(
             prepared, config="--psm 7 -c tessedit_char_whitelist=0123456789,.").strip()
         if not re.fullmatch(r"[0-9]{3,6}|[0-9]{1,3}[,.][0-9]{3}", text):
@@ -954,9 +962,10 @@ def read_radar_crop(crop, lookup, active_modes, angle=0):
 
 
 def read_radar_area(img, lookup, active_modes):
+    attempted = set()
     for crop, angles in radar_number_crops(img):
         for angle in (0, *angles):
-            value = read_radar_crop(crop, lookup, active_modes, angle)
+            value = read_radar_crop(crop, lookup, active_modes, angle, attempted)
             if value is not None:
                 return value
     return None
@@ -1272,13 +1281,22 @@ class RegionSelector:
         self.result = None; self._start_x = self._start_y = 0; self._rect = None
         with mss.mss() as sct:
             monitor = sct.monitors[0]
+            screenshot = sct.grab(monitor) if not pick_point else None
             self._offset_x = monitor["left"]; self._offset_y = monitor["top"]; self._total_w = monitor["width"]; self._total_h = monitor["height"]
         self.win = tk.Toplevel(parent)
-        self.win.overrideredirect(True); self.win.attributes("-topmost", True); self.win.attributes("-alpha", 0.25)
+        self.win.overrideredirect(True); self.win.attributes("-topmost", True); self.win.attributes("-alpha", 0.25 if pick_point else 1.0)
         self.win.configure(bg="#000010")
         self.win.geometry(f"{self._total_w}x{self._total_h}+{self._offset_x}+{self._offset_y}")
         self.canvas = tk.Canvas(self.win, width=self._total_w, height=self._total_h, bg="#000010", highlightthickness=0, cursor="crosshair")
         self.canvas.pack()
+        if screenshot is not None:
+            image = Image.frombytes("RGB", screenshot.size, screenshot.rgb)
+            self.background = ImageTk.PhotoImage(image, master=self.win)
+            self.canvas.create_image(0, 0, image=self.background, anchor="nw")
+            instruction = ("Arrastra para marcar la zona · Esc para cancelar" if LANG == "es"
+                           else "Drag to select the area · Esc to cancel")
+            self.canvas.create_text(20, 20, text=instruction, anchor="nw",
+                                    fill=ACCENT, font=f_ui(12, "bold"))
         if pick_point:
             self.canvas.bind("<ButtonRelease-1>", self._on_point)
             mouse_x, mouse_y = parent.winfo_pointerxy()
@@ -1292,9 +1310,9 @@ class RegionSelector:
             self.canvas.bind("<B1-Motion>", self._on_drag)
             self.canvas.bind("<ButtonRelease-1>", self._on_release)
         self.win.bind("<Escape>", lambda e: self.win.destroy())
-        if pick_point:
-            self.win.wait_visibility()
-            self.win.focus_force()
+        self.win.wait_visibility()
+        self.win.grab_set()
+        self.win.focus_force()
         parent.wait_window(self.win)
 
     def _on_point(self, event):
@@ -1853,7 +1871,7 @@ class Menu:
             self.lbl_hotkey_status.config(text=T('hotkeys_unavailable'), fg=RED)
             return
         hotkey = load_calibration_hotkey()
-        ok = self.hotkeys.add(hotkey, lambda: self.root.after(0, self.calibrate))
+        ok = self.hotkeys.add(hotkey, lambda: self.root.after(0, self.calibrate), exclusive=True)
         self.lbl_hotkey_status.config(text=(f"{hotkey}" if ok else T('hotkeys_unavailable')), fg=GREEN if ok else RED)
 
     def show_help(self): messagebox.showinfo(T("help_title"), T("help_body"))
@@ -2013,6 +2031,8 @@ class App:
         self.root.overrideredirect(False)
         try:
             self.root.iconify()
+            if self.favorite_banner_window is not None:
+                self.favorite_banner_window.withdraw()
         except tk.TclError:
             self.overlay_minimized = False
             self.root.overrideredirect(True)
@@ -2026,13 +2046,18 @@ class App:
         if self.running and not self.overlay_minimized:
             self.root.overrideredirect(True)
             self.root.attributes("-topmost", True)
+            self._render_favorite_banner()
 
     def _calibrate_from_overlay(self):
         if self.selecting_radar_area:
             return
         self.selecting_radar_area = True
+        was_minimized = self.overlay_minimized
         try:
-            self.root.withdraw()
+            self._clear_favorite_alert()
+            if not was_minimized:
+                self.root.withdraw()
+                self.root.update_idletasks()
             selector = RegionSelector(self.root)
             if selector.result:
                 CONFIG_FILE.write_text(json.dumps(selector.result, indent=2), encoding="utf-8")
@@ -2042,14 +2067,16 @@ class App:
             self.info_label.config(text=f"{T('ocr_error')} {e}", fg=RED)
         finally:
             self.selecting_radar_area = False
-            self._show_overlay()
+            if not was_minimized:
+                self._show_overlay()
 
     def _register_app_hotkeys(self):
         self.hotkeys.clear()
         if keyboard is None:
             return
         self.hotkeys.add(DEFAULT_SHOW_OVERLAY_HOTKEY, lambda: self.root.after(0, self._show_overlay))
-        self.hotkeys.add(load_calibration_hotkey(), lambda: self.root.after(0, self._calibrate_from_overlay))
+        self.hotkeys.add(load_calibration_hotkey(),
+                         lambda: self.root.after(0, self._calibrate_from_overlay), exclusive=True)
 
     def __init__(self, region, mapping, active_modes):
         global LANG
@@ -2603,6 +2630,8 @@ class App:
                                   command=self._select_popup_position)
         position_menu.add_command(label="Automática" if LANG == "es" else "Automatic",
                                   command=lambda: self._save_popup_position(None))
+        position_menu.add_command(label="Probar aviso" if LANG == "es" else "Test popup",
+                                  command=lambda: self._show_detection_popup("11655", []))
         position_button.configure(menu=position_menu)
         position_button.pack(side="left")
         self.favorite_banner_window = None
@@ -2725,8 +2754,6 @@ class App:
         popup.withdraw()
         popup.overrideredirect(True)
         popup.attributes("-topmost", True)
-        if os.name == "nt":
-            popup.attributes("-disabled", True)
         frame = tk.Frame(popup, bg=PANEL, highlightthickness=1,
                          highlightbackground=GREEN if hits else ACCENT)
         frame.pack(fill="both", expand=True)
@@ -2747,6 +2774,7 @@ class App:
         popup.update_idletasks()
         self._position_detection_popup(popup)
         popup.deiconify()
+        popup.lift()
         self.alert_timer = self.root.after(4000, self._clear_favorite_alert)
         if hits:
             self._pulse_detection_popup(frame, labels, True)
@@ -3259,15 +3287,26 @@ class App:
                 threading.Thread(target=self._fetch_market_data, args=(material_name, current_id), daemon=True).start()
 
     def _monitor_loop(self):
+        previous_context = None
+        previous_image = None
+        previous_reading = None
         while self.running:
             try:
                 if self.selecting_radar_area:
+                    previous_image = None
                     time.sleep(INTERVAL)
                     continue
                 region = self.region
+                modes = self.active_modes
+                context = (id(region), frozenset(modes), load_ocr_sensitivity())
                 img = capture_region(region)
-                raw = read_number(img, self.lookup, self.active_modes)
-                if self.selecting_radar_area or region is not self.region:
+                if (context == previous_context and previous_image is not None
+                        and np.array_equal(img, previous_image)):
+                    raw = previous_reading
+                else:
+                    raw = read_number(img, self.lookup, modes)
+                    previous_context, previous_image, previous_reading = context, img, raw
+                if self.selecting_radar_area or region is not self.region or modes is not self.active_modes:
                     continue
                 self.history.append(raw)
                 if len(self.history) > HISTORY_SIZE: self.history.pop(0)
